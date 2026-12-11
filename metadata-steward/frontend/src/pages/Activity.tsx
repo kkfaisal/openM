@@ -24,8 +24,6 @@ export default function Activity() {
                 <th>Actor</th>
                 <th>Action</th>
                 <th>Entity</th>
-                <th>Field</th>
-                <th>Change</th>
                 <th>Detail</th>
               </tr>
             </thead>
@@ -40,27 +38,11 @@ export default function Activity() {
                     <div className="flag">{e.actor_type}</div>
                   </td>
                   <td>
-                    <span className="badge field">{e.action.replace(/_/g, " ")}</span>
+                    <span className="onto-action">{e.action.replace(/^ontology\./, "").replace(/[._]/g, " ")}</span>
                   </td>
-                  <td className="mono">{e.entity ?? "—"}</td>
-                  <td className="muted">{e.field ?? "—"}</td>
-                  <td style={{ fontSize: 12.5 }}>
-                    {e.old_value || e.new_value ? (
-                      <>
-                        <span className="muted">{e.old_value ?? "(empty)"}</span>
-                        {e.new_value ? (
-                          <>
-                            {" → "}
-                            <span style={{ fontWeight: 600 }}>{e.new_value}</span>
-                          </>
-                        ) : null}
-                      </>
-                    ) : (
-                      "—"
-                    )}
-                  </td>
+                  <td>{e.entity ?? "—"}</td>
                   <td className="muted" style={{ maxWidth: 320 }}>
-                    {e.detail ?? (e.confidence != null ? `confidence ${e.confidence}` : "")}
+                    {e.detail ?? ""}
                   </td>
                 </tr>
               ))}

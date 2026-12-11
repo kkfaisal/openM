@@ -1,14 +1,13 @@
 # MetaLens: production-style stack.
 #
 #   frontend  :8080  React app (nginx), proxies /api to the backend
-#   backend   :8001  FastAPI steward (talks to your OpenMetadata)
-#   postgres         steward state (findings, approvals, audit, ...)
+#   backend   :8001  FastAPI: ontology, sources, review, Ossie export
+#   postgres         ontology, proposals, sources, audit
 #   qdrant    :6333  vector store for the RAG knowledge base
 #   mlflow    :5000  agent traces, human feedback, evaluation runs
 #
 # Required: METALENS_SECRET_KEY (Fernet key, encrypts connection credentials):
 #   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-# OpenMetadata connections are added in the UI (Metadata Tools → Connect a tool).
 
 services:
   backend:
@@ -19,11 +18,10 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://metalens:${POSTGRES_PASSWORD:-metalens}@postgres:5432/metalens
       METALENS_SECRET_KEY: ${METALENS_SECRET_KEY:?set METALENS_SECRET_KEY}
-      CATALOG_BACKEND: openmetadata
       BOOTSTRAP_DEMO_DATA: "false"
       OPENMETADATA_HOST: ${OPENMETADATA_HOST:-}
       OPENMETADATA_JWT: ${OPENMETADATA_JWT:-}
-      LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+      LLM_PROVIDER: ${LLM_PROVIDER:-auto}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
       QDRANT_URL: http://qdrant:6333

@@ -10,7 +10,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from sqlalchemy import func, or_
+from sqlalchemy import event, func, or_
 from sqlalchemy.orm import Session
 
 from ..models import (
@@ -45,6 +45,31 @@ class OntologyError(ValueError):
         super().__init__(message)
         self.status = status
         self.details = details or []
+
+
+# --------------------------------------------------------------------------- #
+# Concept index sync (semantic matching for reconciliation)
+# --------------------------------------------------------------------------- #
+def _touch(db: Session, concept_id: str) -> None:
+    db.info.setdefault("touched_concepts", set()).add(concept_id)
+
+
+@event.listens_for(Session, "after_commit")
+def _sync_touched(session: Session) -> None:
+    ids = session.info.pop("touched_concepts", None)
+    if not ids:
+        return
+    from ..db import SessionLocal
+    from . import rag
+
+    with SessionLocal() as fresh:
+        for cid in ids:
+            rag.sync_concept(fresh, cid)
+
+
+@event.listens_for(Session, "after_rollback")
+def _forget_touched(session: Session) -> None:
+    session.info.pop("touched_concepts", None)
 
 
 # --------------------------------------------------------------------------- #
@@ -522,6 +547,7 @@ def create_concept(
     )
     db.add(c)
     db.flush()
+    _touch(db, c.id)
     _set_parents(db, c, parents)
     for ev in evidence or []:
         add_evidence(db, target_type="concept", target_id=c.id, actor=actor, **ev)
@@ -592,6 +618,7 @@ def update_concept(db: Session, c: OntologyConcept, data: dict, actor: str) -> O
 
     if c.name != old_name:
         _rename_in_verbalizations(db, old_name, c.name)
+    _touch(db, c.id)
 
     db.flush()
     after = concept_snapshot(db, c)
@@ -650,6 +677,7 @@ def delete_concept(db: Session, c: OntologyConcept, actor: str, *, force: bool =
         OntologyEvidence.target_type == "concept", OntologyEvidence.target_id == c.id
     ).delete(synchronize_session=False)
     sid, cid, name = c.section_id, c.id, c.name
+    _touch(db, cid)
     db.delete(c)
     db.flush()
     _record(
@@ -1001,6 +1029,15 @@ def relation_out(db: Session, r: OntologyRelation) -> dict:
     }
 
 
+def _source_name(db: Session, e: OntologyEvidence) -> str | None:
+    if e.source_kind != "source" or not e.source_ref:
+        return None
+    from ..models import Source
+
+    src = db.get(Source, e.source_ref)
+    return src.name if src else "(removed source)"
+
+
 def concept_detail(db: Session, c: OntologyConcept) -> dict:
     out = concept_brief(c)
     out.update(
@@ -1022,6 +1059,7 @@ def concept_detail(db: Session, c: OntologyConcept) -> dict:
                     "id": e.id,
                     "source_kind": e.source_kind,
                     "source_ref": e.source_ref,
+                    "source_name": _source_name(db, e),
                     "quote": e.quote,
                     "location": e.location,
                     "score": e.score,

@@ -1,15 +1,16 @@
-"""Retrieval-augmented knowledge base over ingested metadata sources.
+"""Semantic index over sources and the ontology itself.
 
-Every ingested document (Slack/Teams messages, spreadsheet rows, transcripts,
-JSON exports) and every extracted fact is chunked, embedded and stored in
-Qdrant with its provenance (dataset, source, author, timestamp, mentioned
-catalog entities). Agents retrieve cited passages as evidence; the UI can
-search, browse and ask questions over the index.
+Two Qdrant collections, both named after the embedding model so vectors never mix:
+
+* ``knowledge__<model>`` — chunks of every ingested source document, with
+  provenance (source, section, author, time, concepts mentioned). Used for
+  evidence, search and "Ask".
+* ``concepts__<model>`` — one point per ontology concept (name, synonyms,
+  definition). Used to reconcile new candidates against what already exists.
 
 Storage:  QDRANT_URL (server, production) or QDRANT_PATH (embedded, dev).
 Embeddings: fastembed (local ONNX, default BAAI/bge-small-en-v1.5) or OpenAI
-(EMBEDDING_PROVIDER=openai). Changing the model needs a reindex; the
-collection name includes the model so vectors never mix.
+(EMBEDDING_PROVIDER=openai).
 """
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ from typing import TYPE_CHECKING, Iterable
 if TYPE_CHECKING:  # pragma: no cover
     from sqlalchemy.orm import Session
 
-    from ..models import ExtractedFact, MetadataSource, SourceDocument
+    from ..models import OntologyConcept, Source, SourceDocument
 
 from .. import config as _config  # noqa: F401  (loads backend/.env before reading env)
 
@@ -50,16 +51,23 @@ _NS = uuid.UUID("6f1b8e8e-3d0e-4c55-9b8a-2a0f6b1d7c11")
 _lock = threading.RLock()
 _client = None
 _embedder = None
-_dim: int | None = None
+_ready: set[str] = set()
 
 
 class RagUnavailable(RuntimeError):
     pass
 
 
+def _slug() -> str:
+    return re.sub(r"[^a-z0-9]+", "_", MODEL.lower()).strip("_")
+
+
 def collection_name() -> str:
-    slug = re.sub(r"[^a-z0-9]+", "_", MODEL.lower()).strip("_")
-    return f"metalens_knowledge__{slug}"
+    return f"knowledge__{_slug()}"
+
+
+def concept_collection() -> str:
+    return f"concepts__{_slug()}"
 
 
 # --------------------------------------------------------------------------- #
@@ -125,36 +133,45 @@ def embed(texts: list[str], *, query: bool = False) -> list[list[float]]:
 # --------------------------------------------------------------------------- #
 # Qdrant
 # --------------------------------------------------------------------------- #
+_INDEXED_FIELDS = {
+    "knowledge": ("source_id", "section", "kind", "concepts", "doc_id"),
+    "concepts": ("concept_id", "section", "kind"),
+}
+
+
 def _get_client():
-    global _client, _dim
+    global _client
     if not ENABLED:
-        raise RagUnavailable("RAG is disabled (RAG_ENABLED=false).")
+        raise RagUnavailable("Semantic search is disabled (RAG_ENABLED=false).")
     with _lock:
-        if _client is not None:
-            return _client
-        from qdrant_client import QdrantClient
-        from qdrant_client.http import models as qm
+        if _client is None:
+            from qdrant_client import QdrantClient
 
-        if QDRANT_URL:
-            client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY, timeout=30)
-        else:
-            Path(QDRANT_PATH).mkdir(parents=True, exist_ok=True)
-            client = QdrantClient(path=QDRANT_PATH)
-
-        name = collection_name()
-        if not client.collection_exists(name):
-            _dim = len(embed(["dimension probe"])[0])
-            client.create_collection(
-                name,
-                vectors_config=qm.VectorParams(size=_dim, distance=qm.Distance.COSINE),
-            )
-            for key in ("dataset_key", "source_id", "kind", "entities", "doc_id"):
-                try:
-                    client.create_payload_index(name, key, qm.PayloadSchemaType.KEYWORD)
-                except Exception:  # noqa: BLE001 — embedded mode ignores indexes
-                    pass
-        _client = client
+            if QDRANT_URL:
+                _client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY, timeout=30)
+            else:
+                Path(QDRANT_PATH).mkdir(parents=True, exist_ok=True)
+                _client = QdrantClient(path=QDRANT_PATH)
+        for name, fields in ((collection_name(), _INDEXED_FIELDS["knowledge"]), (concept_collection(), _INDEXED_FIELDS["concepts"])):
+            if name in _ready:
+                continue
+            _ensure(_client, name, fields)
+            _ready.add(name)
         return _client
+
+
+def _ensure(client, name: str, fields: tuple[str, ...]) -> None:
+    from qdrant_client.http import models as qm
+
+    if client.collection_exists(name):
+        return
+    dim = len(embed(["dimension probe"])[0])
+    client.create_collection(name, vectors_config=qm.VectorParams(size=dim, distance=qm.Distance.COSINE))
+    for key in fields:
+        try:
+            client.create_payload_index(name, key, qm.PayloadSchemaType.KEYWORD)
+        except Exception:  # noqa: BLE001 — embedded mode ignores indexes
+            pass
 
 
 def close() -> None:
@@ -167,14 +184,15 @@ def close() -> None:
             except Exception:  # noqa: BLE001
                 pass
             _client = None
+            _ready.clear()
 
 
 def _filter(
     *,
-    dataset_key: str | None = None,
+    section: str | None = None,
     source_id: str | None = None,
     kind: str | None = None,
-    entity: str | None = None,
+    concept: str | None = None,
     exclude_source_ids: list[str] | None = None,
 ):
     from qdrant_client.http import models as qm
@@ -183,15 +201,11 @@ def _filter(
         qm.FieldCondition(key="source_id", match=qm.MatchValue(value=sid))
         for sid in (exclude_source_ids or [])
     ]
-    must = []
-    for key, value in (
-        ("dataset_key", dataset_key),
-        ("source_id", source_id),
-        ("kind", kind),
-        ("entities", entity),
-    ):
-        if value:
-            must.append(qm.FieldCondition(key=key, match=qm.MatchValue(value=value)))
+    must = [
+        qm.FieldCondition(key=key, match=qm.MatchValue(value=value))
+        for key, value in (("section", section), ("source_id", source_id), ("kind", kind), ("concepts", concept))
+        if value
+    ]
     return qm.Filter(must=must or None, must_not=must_not or None) if (must or must_not) else None
 
 
@@ -211,7 +225,7 @@ def chunk_text(text: str, size: int = CHUNK_CHARS, overlap: int = CHUNK_OVERLAP)
     for p in pieces:
         if not p:
             continue
-        while len(p) > size:  # a single very long sentence
+        while len(p) > size:
             head, p = p[:size], p[size - overlap :]
             if cur:
                 chunks.append(cur)
@@ -227,17 +241,36 @@ def chunk_text(text: str, size: int = CHUNK_CHARS, overlap: int = CHUNK_OVERLAP)
     return chunks
 
 
-def _mentions(text: str, hints: list[str]) -> list[str]:
+def mentions(text: str, names: list[str]) -> list[str]:
+    """Concept names (or synonyms mapped to names) that appear in ``text``."""
     low = text.lower()
     found = []
-    for h in hints:
-        if len(h) >= 3 and re.search(rf"(?<![a-z0-9_]){re.escape(h.lower())}(?![a-z0-9_])", low):
-            found.append(h)
+    for n in names:
+        if len(n) >= 3 and re.search(rf"(?<![a-z0-9_]){re.escape(n.lower())}(?![a-z0-9_])", low):
+            found.append(n)
     return sorted(set(found))[:20]
 
 
+def _concept_terms(db: "Session") -> dict[str, str]:
+    """term (name, split name or synonym) -> concept name."""
+    from ..models import OntologyConcept
+
+    terms: dict[str, str] = {}
+    for c in db.query(OntologyConcept).all():
+        terms[c.name] = c.name
+        spaced = re.sub(r"(?<!^)(?=[A-Z])", " ", c.name)
+        terms[spaced] = c.name
+        for s in c.synonyms or []:
+            terms[s] = c.name
+    return terms
+
+
+def concepts_in(text: str, terms: dict[str, str]) -> list[str]:
+    return sorted({terms[t] for t in mentions(text, list(terms))})
+
+
 # --------------------------------------------------------------------------- #
-# Indexing
+# Indexing: source passages
 # --------------------------------------------------------------------------- #
 @dataclass
 class _Point:
@@ -246,7 +279,7 @@ class _Point:
     payload: dict = field(default_factory=dict)
 
 
-def _doc_points(source: "MetadataSource", docs: Iterable["SourceDocument"], hints: list[str]) -> list[_Point]:
+def _doc_points(source: "Source", section: str | None, docs: Iterable["SourceDocument"], terms: dict[str, str]) -> list[_Point]:
     pts: list[_Point] = []
     for d in docs:
         for i, chunk in enumerate(chunk_text(d.content)):
@@ -256,7 +289,7 @@ def _doc_points(source: "MetadataSource", docs: Iterable["SourceDocument"], hint
                     text=chunk,
                     payload={
                         "kind": "document",
-                        "dataset_key": source.dataset_key,
+                        "section": section,
                         "source_id": source.id,
                         "source_name": source.name,
                         "source_kind": source.kind,
@@ -266,7 +299,7 @@ def _doc_points(source: "MetadataSource", docs: Iterable["SourceDocument"], hint
                         "channel": d.channel,
                         "ts": d.ts.isoformat() if d.ts else None,
                         "chunk_index": i,
-                        "entities": _mentions(chunk, hints),
+                        "concepts": concepts_in(chunk, terms),
                         "text": chunk,
                     },
                 )
@@ -274,33 +307,7 @@ def _doc_points(source: "MetadataSource", docs: Iterable["SourceDocument"], hint
     return pts
 
 
-def _fact_points(source: "MetadataSource", facts: Iterable["ExtractedFact"]) -> list[_Point]:
-    pts = []
-    for f in facts:
-        text = f.statement if not f.entity else f"{f.entity}: {f.statement}"
-        pts.append(
-            _Point(
-                id=str(uuid.uuid5(_NS, f"fact:{f.id}")),
-                text=text,
-                payload={
-                    "kind": "fact",
-                    "dataset_key": f.dataset_key,
-                    "source_id": source.id,
-                    "source_name": source.name,
-                    "source_kind": source.kind,
-                    "fact_id": f.id,
-                    "category": f.category,
-                    "confidence": f.confidence,
-                    "entities": [f.entity] if f.entity else [],
-                    "text": text,
-                    "evidence_text": f.evidence_text,
-                },
-            )
-        )
-    return pts
-
-
-def _upsert(points: list[_Point]) -> int:
+def _upsert(collection: str, points: list[_Point]) -> int:
     if not points:
         return 0
     from qdrant_client.http import models as qm
@@ -310,11 +317,8 @@ def _upsert(points: list[_Point]) -> int:
         batch = points[i : i + 128]
         vectors = embed([p.text for p in batch])
         client.upsert(
-            collection_name(),
-            points=[
-                qm.PointStruct(id=p.id, vector=v, payload=p.payload)
-                for p, v in zip(batch, vectors)
-            ],
+            collection,
+            points=[qm.PointStruct(id=p.id, vector=v, payload=p.payload) for p, v in zip(batch, vectors)],
         )
     return len(points)
 
@@ -323,41 +327,133 @@ def delete_source(source_id: str) -> None:
     from qdrant_client.http import models as qm
 
     with _lock:
-        client = _get_client()
-        client.delete(
-            collection_name(),
-            points_selector=qm.FilterSelector(filter=_filter(source_id=source_id)),
+        _get_client().delete(
+            collection_name(), points_selector=qm.FilterSelector(filter=_filter(source_id=source_id))
         )
 
 
-def index_source(db: "Session", source: "MetadataSource") -> int:
-    """(Re)build the index for one source: its documents and facts."""
-    from ..models import ExtractedFact, SourceDocument
-    from .sources import entity_hints
+def index_source(db: "Session", source: "Source") -> int:
+    """(Re)build the passage index for one source."""
+    from ..models import OntologySection, SourceDocument
 
-    hints = entity_hints(db, source.dataset_key)
+    section = db.get(OntologySection, source.section_id).key if source.section_id else None
     docs = db.query(SourceDocument).filter(SourceDocument.source_id == source.id).all()
-    facts = db.query(ExtractedFact).filter(ExtractedFact.source_id == source.id).all()
+    terms = _concept_terms(db)
     with _lock:
         delete_source(source.id)
-        n = _upsert(_doc_points(source, docs, hints) + _fact_points(source, facts))
+        n = _upsert(collection_name(), _doc_points(source, section, docs, terms))
     meta = dict(source.config or {})
     meta["rag"] = {"chunks": n, "model": MODEL, "collection": collection_name()}
     source.config = meta
     return n
 
 
-def reindex_all(db: "Session", dataset_key: str | None = None) -> dict[str, int]:
-    from ..models import MetadataSource
+# --------------------------------------------------------------------------- #
+# Indexing: concepts
+# --------------------------------------------------------------------------- #
+def concept_text(name: str, definition: str | None, synonyms: list[str] | None) -> str:
+    spaced = re.sub(r"(?<!^)(?=[A-Z])", " ", name)
+    syn = f" (also: {', '.join(synonyms)})" if synonyms else ""
+    return f"{spaced}{syn}: {definition or ''}".strip().rstrip(":")
 
-    q = db.query(MetadataSource)
-    if dataset_key:
-        q = q.filter(MetadataSource.dataset_key == dataset_key)
-    out = {}
-    for s in q.all():
-        out[s.id] = index_source(db, s)
-    db.commit()
-    return out
+
+def index_concept(c: "OntologyConcept") -> None:
+    point = _Point(
+        id=str(uuid.uuid5(_NS, f"concept:{c.id}")),
+        text=concept_text(c.name, c.definition, c.synonyms),
+        payload={
+            "concept_id": c.id,
+            "name": c.name,
+            "kind": c.kind,
+            "section": c.section.key if c.section else None,
+            "status": c.status,
+            "definition": c.definition,
+            "synonyms": list(c.synonyms or []),
+        },
+    )
+    point.payload["text"] = point.text
+    with _lock:
+        _upsert(concept_collection(), [point])
+
+
+def delete_concept(concept_id: str) -> None:
+    from qdrant_client.http import models as qm
+
+    with _lock:
+        _get_client().delete(
+            concept_collection(),
+            points_selector=qm.PointIdsList(points=[str(uuid.uuid5(_NS, f"concept:{concept_id}"))]),
+        )
+
+
+def reindex_concepts(db: "Session") -> int:
+    from qdrant_client.http import models as qm
+
+    from ..models import OntologyConcept
+
+    concepts = db.query(OntologyConcept).all()
+    with _lock:
+        client = _get_client()
+        client.delete(concept_collection(), points_selector=qm.FilterSelector(filter=qm.Filter()))
+        for c in concepts:
+            index_concept(c)
+    return len(concepts)
+
+
+def sync_concept(db: "Session", concept_id: str) -> None:
+    """Best-effort: keep the concept index in step after an edit or delete."""
+    from ..models import OntologyConcept
+
+    if not ENABLED:
+        return
+    try:
+        c = db.get(OntologyConcept, concept_id)
+        if c is None:
+            delete_concept(concept_id)
+        else:
+            index_concept(c)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Concept index update failed for %s: %s", concept_id, e)
+
+
+@dataclass
+class ConceptMatch:
+    concept_id: str
+    name: str
+    section: str | None
+    kind: str
+    score: float
+    definition: str | None
+
+    def as_dict(self) -> dict:
+        return {
+            "concept_id": self.concept_id,
+            "name": self.name,
+            "section": self.section,
+            "kind": self.kind,
+            "score": round(self.score, 3),
+            "definition": self.definition,
+        }
+
+
+def similar_concepts(text: str, *, k: int = 5, min_score: float = 0.6) -> list[ConceptMatch]:
+    if not ENABLED or not (text or "").strip():
+        return []
+    client = _get_client()
+    vec = embed([text], query=True)[0]
+    res = client.query_points(concept_collection(), query=vec, limit=k, with_payload=True).points
+    return [
+        ConceptMatch(
+            concept_id=p.payload.get("concept_id"),
+            name=p.payload.get("name"),
+            section=p.payload.get("section"),
+            kind=p.payload.get("kind"),
+            score=float(p.score),
+            definition=p.payload.get("definition"),
+        )
+        for p in res
+        if p.score >= min_score and p.payload
+    ]
 
 
 # --------------------------------------------------------------------------- #
@@ -379,10 +475,9 @@ class Hit:
 def search(
     query: str,
     *,
-    dataset_key: str | None = None,
+    section: str | None = None,
     source_id: str | None = None,
-    kind: str | None = None,
-    entity: str | None = None,
+    concept: str | None = None,
     k: int = 8,
     min_score: float | None = None,
     exclude_source_ids: list[str] | None = None,
@@ -393,20 +488,14 @@ def search(
     if not query:
         return []
     floor = MIN_SCORE if min_score is None else min_score
-    with obs.span("rag.search", "RETRIEVER", dataset_key=dataset_key, kind=kind, k=k, min_score=floor) as span:
+    with obs.span("rag.search", "RETRIEVER", section=section, k=k, min_score=floor) as span:
         span.set_inputs({"query": query})
         client = _get_client()
         vec = embed([query], query=True)[0]
         res = client.query_points(
             collection_name(),
             query=vec,
-            query_filter=_filter(
-                dataset_key=dataset_key,
-                source_id=source_id,
-                kind=kind,
-                entity=entity,
-                exclude_source_ids=exclude_source_ids,
-            ),
+            query_filter=_filter(section=section, source_id=source_id, concept=concept, exclude_source_ids=exclude_source_ids),
             limit=k,
             with_payload=True,
         ).points
@@ -417,15 +506,7 @@ def search(
         ]
         span.set_outputs(
             [
-                {
-                    "id": h.id,
-                    "page_content": h.text,
-                    "metadata": {
-                        "score": round(h.score, 4),
-                        "source": h.payload.get("source_name"),
-                        "kind": h.payload.get("kind"),
-                    },
-                }
+                {"id": h.id, "page_content": h.text, "metadata": {"score": round(h.score, 4), "source": h.payload.get("source_name")}}
                 for h in hits
             ]
         )
@@ -434,17 +515,16 @@ def search(
 
 def browse(
     *,
-    dataset_key: str | None = None,
+    section: str | None = None,
     source_id: str | None = None,
-    kind: str | None = None,
-    entity: str | None = None,
+    concept: str | None = None,
     limit: int = 50,
     offset: str | None = None,
 ) -> tuple[list[Hit], str | None]:
     client = _get_client()
     pts, nxt = client.scroll(
         collection_name(),
-        scroll_filter=_filter(dataset_key=dataset_key, source_id=source_id, kind=kind, entity=entity),
+        scroll_filter=_filter(section=section, source_id=source_id, concept=concept),
         limit=limit,
         offset=offset,
         with_payload=True,
@@ -455,8 +535,7 @@ def browse(
 
 
 def count(**filters) -> int:  # noqa: ANN003
-    client = _get_client()
-    return int(client.count(collection_name(), count_filter=_filter(**filters), exact=True).count)
+    return int(_get_client().count(collection_name(), count_filter=_filter(**filters), exact=True).count)
 
 
 def status() -> dict:
@@ -472,43 +551,15 @@ def status() -> dict:
         "ready": False,
         "error": None,
         "total_chunks": 0,
+        "total_concepts": 0,
     }
     if not ENABLED:
         return info
     try:
+        client = _get_client()
         info["total_chunks"] = count()
+        info["total_concepts"] = int(client.count(concept_collection(), exact=True).count)
         info["ready"] = True
     except Exception as e:  # noqa: BLE001
         info["error"] = str(e)
     return info
-
-
-def retrieve_for_entity(
-    *,
-    dataset_key: str,
-    table_name: str,
-    column_name: str | None = None,
-    k: int = 4,
-) -> list[Hit]:
-    """Passages that talk about a table/column, for agent evidence.
-
-    Never raises: retrieval is best-effort context for agents.
-    """
-    if not ENABLED:
-        return []
-    subject = f"{table_name}.{column_name}" if column_name else table_name
-    words = re.sub(r"[_\W]+", " ", subject).strip()
-    query = (
-        f"What does the {column_name} column in the {table_name} table mean? {words}"
-        if column_name
-        else f"What is the {table_name} table used for? {words}"
-    )
-    try:
-        hits = search(query, dataset_key=dataset_key, kind="document", k=k * 2)
-    except Exception as e:  # noqa: BLE001
-        log.warning("RAG retrieval failed: %s", e)
-        return []
-    # Prefer passages that actually mention the entity.
-    needle = (column_name or table_name).lower()
-    hits.sort(key=lambda h: (needle in h.text.lower(), h.score), reverse=True)
-    return hits[:k]

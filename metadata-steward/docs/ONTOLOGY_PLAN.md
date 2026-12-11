@@ -88,11 +88,11 @@ Source ─► Extract agent ─► Candidates (+evidence) ─► Reconcile agent
 | Phase | Delivers | Done when |
 |---|---|---|
 | **0 Foundations** ✅ | Branch, data model + migrations, Ossie adapter (export, import, validate against vendored schemas), sections CRUD, manual concept/relation editing, concept page, Core section seed | A hand-built section exports to Ossie YAML that passes official schema validation |
-| **1 Text sources** | Extract agents for documents, audio, glossary CSV; Qdrant concept index; Reconcile agent; Review inbox for proposals | Uploading the ecommerce data dictionary produces reviewable proposals that merge rather than duplicate |
+| **1 Text sources** ✅ | Extract agents for documents, audio, glossary CSV; Qdrant concept index; Reconcile agent; Review inbox for proposals | Uploading the ecommerce data dictionary produces reviewable proposals that merge rather than duplicate |
 | **2 OpenMetadata connector** | Table/column/FK → concept proposals + `DataMapping`s; semantic-model + mapping export | Ecommerce DB yields Customer/Order/Product with mappings, validated as Ossie |
 | **3 View & query** | Graph explorer, search, Ask (graph + RAG), REST API, MCP server | A user can answer "what is X / how is X related to Y / where does X live" in the UI and via MCP |
 | **4 Releases & quality** | Section versioning, release diffs, git export; golden ontology for ecommerce; MLflow evals for extraction + reconciliation | Eval runs logged in MLflow with precision/recall on concepts and relations |
-| **5 Cleanup** | Remove catalog-centric pages/models, update README, docker-compose, demo seed | App reads as an ontology product end-to-end |
+| **5 Cleanup** ✅ (pulled into Phase 1) | Remove catalog-centric pages/models, update README, docker-compose, demo seed | App reads as an ontology product end-to-end |
 
 ## 7. Phase 0 notes (done 2026-12-11)
 
@@ -107,7 +107,27 @@ Source ─► Extract agent ─► Candidates (+evidence) ─► Reconcile agent
   `annotations.metalens`); relationship `verbalizes` is required; multiplicity is only
   `ManyToOne | OneToOne`.
 
-## 8. Risks
+## 8. Phase 1 notes (done 2026-12-11)
+
+- All metadata-steward code (findings, recommendations, catalog, policies, quality, scans,
+  evals, demo ecommerce DB) was removed. The app is ontology-only. OpenMetadata returns in
+  Phase 2 as a source connector (old client code is in git history at `d86b4b4`).
+- Pipeline (`services/sources.py`): ingest → index passages in Qdrant → extract
+  (`services/extraction.py`: glossary rows, LLM, or sentence-pattern fallback) → reconcile
+  (`services/proposals.py`) → proposals. Reconciliation runs one source at a time.
+- Reconcile rules: exact name/synonym match → evidence (+ synonym/definition/parent
+  proposals); vector similarity ≥ 0.93 → synonym proposal; else new-concept proposal with
+  similar concepts listed. Relations depend on the concept proposals they need; a concept
+  only mentioned in a relation becomes a low-confidence placeholder that a later definition
+  fills in. Rejections are remembered by fingerprint and never re-proposed.
+- Approving applies dependencies first; rejecting cascades to dependants. Every decision is
+  logged to MLflow as human feedback when tracing is on.
+- UI: `/` ontology home, `/review` inbox (J/K/A/E/R keys, bulk approve ≥ 85%), `/sources`
+  (upload, paste, Slack/Teams, webhook), `/ask` (Ask + search), Activity, Settings.
+- Without an OpenAI key, documents only yield what sentence patterns catch ("A X is…",
+  "Each X belongs to one Y", "X, also called Y"). Glossaries work fully.
+
+## 9. Risks
 
 - **Draft spec** (`0.3.0.dev0`, mapping docs not yet supported by converters) → adapter layer, pinned schemas, upgrade as a single module.
 - **Spec gaps**: no many-to-many relationships in the semantic model (model as bridge concepts); no synonyms construct in the ontology (store in `ai_context` / `annotations` on export).

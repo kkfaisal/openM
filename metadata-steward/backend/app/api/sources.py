@@ -1,245 +1,271 @@
-"""Metadata-source endpoints: connect channels under a dataset, ingest,
-extract, and inspect the extracted knowledge."""
+"""Sources API: upload, paste, connect, webhook; status and documents."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadFile
+from datetime import datetime
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..db import get_db
-from ..models import CatalogTable, ExtractedFact, MetadataSource, SourceDocument
-from ..schemas import (
-    ExtractedFactOut,
-    SourceConnectRequest,
-    SourceDetail,
-    SourceDocumentOut,
-    SourceExtractResult,
-    SourceOut,
-    SourceScheduleUpdate,
-)
-from ..services import sources as sources_service
+from ..models import AgentRun, OntologyProposal, OntologySection, Source, SourceDocument
+from ..services import sources as svc
+from ..services.llm import llm_status
 
 router = APIRouter(prefix="/api", tags=["sources"])
 
-
-def _dataset_exists(db: Session, key: str) -> bool:
-    try:
-        service, database = key.split(".", 1)
-    except ValueError:
-        return False
-    return (
-        db.query(CatalogTable)
-        .filter(
-            CatalogTable.service_name == service,
-            CatalogTable.database_name == database,
-        )
-        .first()
-        is not None
-    )
+MAX_UPLOAD = 200 * 1024 * 1024
 
 
-def _source_out(source: MetadataSource) -> SourceOut:
-    return SourceOut(
-        id=source.id,
-        name=source.name,
-        kind=source.kind,
-        connection=source.connection,
-        status=source.status,
-        document_count=source.document_count,
-        fact_count=source.fact_count,
-        schedule_enabled=source.schedule_enabled,
-        dataset_key=source.dataset_key,
-        config=sources_service._mask_config(source.config),
-        error=source.error,
-        interval_minutes=source.interval_minutes,
-        last_sync_at=source.last_sync_at,
-        next_sync_at=source.next_sync_at,
-        created_at=source.created_at,
-        updated_at=source.updated_at,
-        summary=source.summary,
-    )
+def _iso(d: datetime | None) -> str | None:
+    return d.isoformat() if d else None
 
 
-@router.get("/datasets/{key}/sources", response_model=list[SourceOut])
-def list_sources(key: str, db: Session = Depends(get_db)):
-    sources = (
-        db.query(MetadataSource)
-        .filter(MetadataSource.dataset_key == key)
-        .order_by(MetadataSource.created_at.desc())
+def _out(db: Session, s: Source, pending: dict | None = None) -> dict:
+    section = db.get(OntologySection, s.section_id) if s.section_id else None
+    if pending is None:
+        pending = {
+            s.id: db.query(OntologyProposal)
+            .filter(OntologyProposal.source_id == s.id, OntologyProposal.status == "PENDING")
+            .count()
+        }
+    status = "PROCESSING" if svc.is_running(s.id) and s.status != "ERROR" else s.status
+    return {
+        "id": s.id,
+        "name": s.name,
+        "kind": s.kind,
+        "connection": s.connection,
+        "section": section.key if section else None,
+        "section_name": section.name if section else None,
+        "status": status,
+        "config": svc.mask_config(s.config),
+        "chunks": ((s.config or {}).get("rag") or {}).get("chunks"),
+        "document_count": s.document_count,
+        "proposal_count": s.proposal_count,
+        "pending_proposals": pending.get(s.id, 0),
+        "extractor": s.extractor,
+        "error": s.error,
+        "schedule_enabled": s.schedule_enabled,
+        "interval_minutes": s.interval_minutes,
+        "last_sync_at": _iso(s.last_sync_at),
+        "next_sync_at": _iso(s.next_sync_at),
+        "last_processed_at": _iso(s.last_processed_at),
+        "created_at": _iso(s.created_at),
+    }
+
+
+@router.get("/sources/status")
+def pipeline_status() -> dict:
+    from ..services import rag
+
+    return {"llm": llm_status(), "search": rag.status()}
+
+
+@router.get("/sources")
+def list_sources(db: Session = Depends(get_db)) -> list[dict]:
+    pending = dict(
+        db.query(OntologyProposal.source_id, func.count())
+        .filter(OntologyProposal.status == "PENDING", OntologyProposal.source_id.isnot(None))
+        .group_by(OntologyProposal.source_id)
         .all()
     )
-    return [_source_out(s) for s in sources]
+    return [_out(db, s, pending) for s in db.query(Source).order_by(Source.created_at.desc()).all()]
 
 
-@router.post("/datasets/{key}/sources/upload", response_model=SourceOut)
-async def upload_source(
-    key: str,
-    db: Session = Depends(get_db),
+@router.post("/sources/upload", status_code=201)
+async def upload(
     file: UploadFile = File(...),
     name: str = Form(""),
-):
-    if not _dataset_exists(db, key):
-        raise HTTPException(status_code=404, detail="Dataset not found")
-    raw = await file.read()
+    section: str = Form(""),
+    db: Session = Depends(get_db),
+) -> dict:
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "The file is empty.")
+    if len(data) > MAX_UPLOAD:
+        raise HTTPException(413, "The file is larger than 200 MB.")
     try:
-        source = sources_service.create_from_upload(
-            db,
-            dataset_key=key,
-            name=name.strip() or (file.filename or "Upload"),
-            filename=file.filename or "upload",
-            file_bytes=raw,
-        )
-    except Exception as e:  # noqa: BLE001
-        db.rollback()
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    return _source_out(source)
+        s = svc.create_from_upload(db, name=name, filename=file.filename or "upload", data=data, section=section or None)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return _out(db, s)
 
 
-@router.post("/datasets/{key}/sources", response_model=SourceOut)
-def connect_source(key: str, body: SourceConnectRequest, db: Session = Depends(get_db)):
-    if not _dataset_exists(db, key):
-        raise HTTPException(status_code=404, detail="Dataset not found")
+class TextIn(BaseModel):
+    name: str = "Pasted text"
+    text: str = Field(min_length=1)
+    section: str | None = None
+
+
+@router.post("/sources/text", status_code=201)
+def paste(body: TextIn, db: Session = Depends(get_db)) -> dict:
+    try:
+        s = svc.create_from_text(db, name=body.name, text=body.text, section=body.section)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return _out(db, s)
+
+
+class ConnectIn(BaseModel):
+    name: str
+    kind: str  # slack | teams
+    config: dict = Field(default_factory=dict)
+    section: str | None = None
+    schedule_enabled: bool = False
+    interval_minutes: int = 60
+
+
+@router.post("/sources/connect", status_code=201)
+def connect(body: ConnectIn, db: Session = Depends(get_db)) -> dict:
     if body.kind not in ("slack", "teams"):
-        raise HTTPException(status_code=400, detail="Only slack/teams API connection is supported here")
-    source = sources_service.create_from_api(
-        db,
-        dataset_key=key,
-        name=body.name,
-        kind=body.kind,
-        config=body.config,
-        schedule_enabled=body.schedule_enabled,
-        interval_minutes=body.interval_minutes,
-    )
-    return _source_out(source)
+        raise HTTPException(400, "Only Slack and Teams can be connected live.")
+    try:
+        s = svc.create_from_api(
+            db,
+            name=body.name,
+            kind=body.kind,
+            config=body.config,
+            section=body.section,
+            schedule_enabled=body.schedule_enabled,
+            interval_minutes=body.interval_minutes,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return _out(db, s)
 
 
-@router.post("/webhooks/{dataset_key}", response_model=SourceOut)
-def webhook_ingest(dataset_key: str, payload: dict = Body(...), db: Session = Depends(get_db)):
-    """Ingest data pushed from an external system via a per-dataset webhook.
-
-    Accepts our simple ``{"text": ...}`` format, a Slack Events API message, or
-    a Teams message. Each POST appends a document to a webhook source (scoped
-    by dataset + name + kind) and re-runs extraction.
-    """
-    if not _dataset_exists(db, dataset_key):
-        raise HTTPException(status_code=404, detail="Dataset not found")
-    data = sources_service.normalize_webhook_payload(payload)
-    if not data["text"]:
-        raise HTTPException(status_code=400, detail="A non-empty 'text' field is required")
-    source = sources_service.ingest_webhook(
-        db,
-        dataset_key=dataset_key,
-        name=data["name"],
-        kind=data["kind"],
-        text=data["text"],
-        author=data["author"],
-        channel=data["channel"],
-    )
-    return _source_out(source)
+@router.post("/webhooks/{section}", status_code=201)
+async def webhook(section: str, payload: dict, db: Session = Depends(get_db)) -> dict:
+    """Push text into the ontology pipeline (Slack Events, Teams, or {"text": ...})."""
+    text = str(payload.get("text") or (payload.get("event") or {}).get("text") or "").strip()
+    if not text:
+        raise HTTPException(400, "No text in the payload.")
+    sec = None if section in ("-", "none") else section
+    try:
+        s = svc.ingest_webhook(
+            db,
+            section=sec,
+            name=str(payload.get("name") or "Webhook"),
+            kind=str(payload.get("kind") or "webhook"),
+            text=text,
+            author=payload.get("author") or (payload.get("event") or {}).get("user"),
+            channel=payload.get("channel") or (payload.get("event") or {}).get("channel"),
+        )
+    except ValueError as e:
+        raise HTTPException(404, str(e)) from e
+    return _out(db, s)
 
 
-@router.get("/sources/{id}", response_model=SourceDetail)
-def get_source(id: str, db: Session = Depends(get_db)):
-    source = db.get(MetadataSource, id)
-    if source is None:
-        raise HTTPException(status_code=404, detail="Source not found")
-    facts = (
-        db.query(ExtractedFact)
-        .filter(ExtractedFact.source_id == id)
-        .order_by(ExtractedFact.created_at.desc())
+def _get(db: Session, sid: str) -> Source:
+    s = db.get(Source, sid)
+    if not s:
+        raise HTTPException(404, "Source not found")
+    return s
+
+
+@router.get("/sources/{sid}")
+def get_source(sid: str, db: Session = Depends(get_db)) -> dict:
+    s = _get(db, sid)
+    out = _out(db, s)
+    runs = (
+        db.query(AgentRun)
+        .filter(AgentRun.source_id == s.id)
+        .order_by(AgentRun.started_at.desc())
+        .limit(5)
         .all()
     )
-    documents = (
+    out["runs"] = [
+        {
+            "id": r.id,
+            "status": r.status,
+            "started_at": _iso(r.started_at),
+            "finished_at": _iso(r.finished_at),
+            "steps": r.steps or [],
+            "result": r.result_json or {},
+            "trace_id": r.trace_id,
+        }
+        for r in runs
+    ]
+    counts = dict(
+        db.query(OntologyProposal.status, func.count())
+        .filter(OntologyProposal.source_id == s.id)
+        .group_by(OntologyProposal.status)
+        .all()
+    )
+    out["proposals_by_status"] = counts
+    return out
+
+
+@router.get("/sources/{sid}/documents")
+def documents(sid: str, limit: int = 200, db: Session = Depends(get_db)) -> list[dict]:
+    _get(db, sid)
+    docs = (
         db.query(SourceDocument)
-        .filter(SourceDocument.source_id == id)
-        .order_by(SourceDocument.ingested_at.asc())
-        .limit(200)
+        .filter(SourceDocument.source_id == sid)
+        .order_by(SourceDocument.ingested_at, SourceDocument.external_id)
+        .limit(limit)
         .all()
     )
-    return SourceDetail(
-        **_source_out(source).model_dump(),
-        facts=[ExtractedFactOut.model_validate(f) for f in facts],
-        documents=[SourceDocumentOut.model_validate(d) for d in documents],
-    )
-
-
-@router.get("/sources/{id}/documents", response_model=list[SourceDocumentOut])
-def list_documents(
-    id: str, q: str = "", limit: int = 200, db: Session = Depends(get_db)
-):
-    source = db.get(MetadataSource, id)
-    if source is None:
-        raise HTTPException(status_code=404, detail="Source not found")
-    query = db.query(SourceDocument).filter(SourceDocument.source_id == id)
-    if q:
-        query = query.filter(SourceDocument.content.ilike(f"%{q}%"))
     return [
-        SourceDocumentOut.model_validate(d)
-        for d in query.order_by(SourceDocument.ingested_at.asc()).limit(min(limit, 1000)).all()
+        {
+            "id": d.id,
+            "kind": d.kind,
+            "author": d.author,
+            "channel": d.channel,
+            "ts": _iso(d.ts),
+            "content": d.content,
+            "processed": d.processed,
+        }
+        for d in docs
     ]
 
 
-@router.get("/sources/{id}/facts", response_model=list[ExtractedFactOut])
-def list_facts(id: str, db: Session = Depends(get_db)):
-    source = db.get(MetadataSource, id)
-    if source is None:
-        raise HTTPException(status_code=404, detail="Source not found")
-    facts = (
-        db.query(ExtractedFact)
-        .filter(ExtractedFact.source_id == id)
-        .order_by(ExtractedFact.created_at.desc())
-        .all()
-    )
-    return [ExtractedFactOut.model_validate(f) for f in facts]
+@router.post("/sources/{sid}/process")
+def reprocess(sid: str, db: Session = Depends(get_db)) -> dict:
+    s = _get(db, sid)
+    if s.connection == "upload" and s.document_count == 0:
+        svc.schedule(s.id, ingest=True)
+    else:
+        svc.schedule(s.id, reprocess=True)
+    return _out(db, s)
 
 
-@router.post("/sources/{id}/extract", response_model=SourceExtractResult)
-def extract_source(id: str, db: Session = Depends(get_db)):
-    source = db.get(MetadataSource, id)
-    if source is None:
-        raise HTTPException(status_code=404, detail="Source not found")
+@router.post("/sources/{sid}/sync")
+def sync(sid: str, db: Session = Depends(get_db)) -> dict:
+    s = _get(db, sid)
     try:
-        n = sources_service.reextract(db, source)
-    except Exception as e:  # noqa: BLE001
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    return SourceExtractResult(
-        source=_source_out(db.get(MetadataSource, id)),
-        documents=source.document_count,
-        facts=n,
-    )
+        svc.sync(db, s)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return _out(db, s)
 
 
-@router.post("/sources/{id}/sync", response_model=SourceOut)
-def sync_source(id: str, db: Session = Depends(get_db)):
-    """CDC sync: pull only new/changed messages since the last watermark."""
-    source = db.get(MetadataSource, id)
-    if source is None:
-        raise HTTPException(status_code=404, detail="Source not found")
-    if source.connection != "api":
-        raise HTTPException(status_code=400, detail="Only Slack/Teams API sources can be synced")
-    try:
-        sources_service.sync_source(db, source)
-    except Exception as e:  # noqa: BLE001
-        raise HTTPException(status_code=400, detail=str(e)) from e
-    return _source_out(db.get(MetadataSource, id))
+class SourceUpdate(BaseModel):
+    name: str | None = None
+    section: str | None = None
+    schedule_enabled: bool | None = None
+    interval_minutes: int | None = None
 
 
-@router.put("/sources/{id}/schedule", response_model=SourceOut)
-def schedule_source(id: str, body: SourceScheduleUpdate, db: Session = Depends(get_db)):
-    source = db.get(MetadataSource, id)
-    if source is None:
-        raise HTTPException(status_code=404, detail="Source not found")
-    if source.connection != "api":
-        raise HTTPException(status_code=400, detail="Only Slack/Teams API sources can be scheduled")
-    source = sources_service.set_schedule(
-        db, source, enabled=body.enabled, interval_minutes=body.interval_minutes
-    )
-    return _source_out(source)
+@router.put("/sources/{sid}")
+def update(sid: str, body: SourceUpdate, db: Session = Depends(get_db)) -> dict:
+    s = _get(db, sid)
+    if body.name is not None and body.name.strip():
+        s.name = body.name.strip()
+    if body.section is not None:
+        try:
+            s.section_id = svc._section_id(db, body.section or None)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+    if body.schedule_enabled is not None:
+        svc.set_schedule(db, s, enabled=body.schedule_enabled, interval_minutes=body.interval_minutes or s.interval_minutes)
+    db.commit()
+    return _out(db, s)
 
 
-@router.delete("/sources/{id}", status_code=204)
-def delete_source(id: str, db: Session = Depends(get_db)):
-    source = db.get(MetadataSource, id)
-    if source is None:
-        raise HTTPException(status_code=404, detail="Source not found")
-    sources_service.delete_source(db, source)
-    return None
+@router.delete("/sources/{sid}", status_code=204)
+def delete(sid: str, db: Session = Depends(get_db)) -> Response:
+    svc.delete(db, _get(db, sid))
+    return Response(status_code=204)

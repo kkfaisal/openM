@@ -242,8 +242,12 @@ export default function Concept() {
                   <li key={e.id}>
                     {e.quote && <blockquote>{e.quote}</blockquote>}
                     <span className="muted onto-small">
-                      {e.source_kind}
-                      {e.source_ref ? ` · ${e.source_ref}` : ""} · {e.created_by} · {relTime(e.created_at)}
+                      {e.source_name && e.source_ref ? (
+                        <Link to={`/sources/${e.source_ref}`}>{e.source_name}</Link>
+                      ) : (
+                        e.source_ref ?? e.source_kind
+                      )}{" "}
+                      · {e.created_by.replace(/^agent:/, "read by ")} · {relTime(e.created_at)}
                     </span>
                   </li>
                 ))}

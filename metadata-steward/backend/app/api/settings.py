@@ -7,7 +7,20 @@ from sqlalchemy.orm import Session
 from ..config import openai_api_key, set_openai_api_key, settings as app_settings
 from ..db import get_db
 from ..models import SystemSetting
-from ..schemas import OpenAIKeyUpdate, SettingOut, SettingUpdate
+from pydantic import BaseModel
+
+
+class SettingOut(BaseModel):
+    key: str
+    value: dict
+
+
+class SettingUpdate(BaseModel):
+    value: dict
+
+
+class OpenAIKeyUpdate(BaseModel):
+    api_key: str = ""
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -19,26 +32,14 @@ def list_settings(db: Session = Depends(get_db)):
     base = [
         SettingOut(key="app_name", value={"value": app_settings.app_name}),
         SettingOut(key="version", value={"value": app_settings.version}),
-        SettingOut(
-            key="catalog_backend",
-            value={"value": app_settings.catalog_backend},
-        ),
         SettingOut(key="llm_provider", value={"value": app_settings.llm_provider}),
         SettingOut(key="openai_model", value={"value": app_settings.openai_model}),
-        SettingOut(
-            key="openmetadata_configured",
-            value={"value": bool(app_settings.openmetadata_host)},
-        ),
-        SettingOut(
-            key="openmetadata_host",
-            value={"value": app_settings.openmetadata_host or ""},
-        ),
         SettingOut(
             key="openai_configured",
             value={"value": bool(openai_api_key())},
         ),
     ]
-    base += [SettingOut(key=r.key, value=r.value) for r in rows]
+    base += [SettingOut(key=r.key, value=r.value) for r in rows if r.key != "openai_api_key"]
     return base
 
 

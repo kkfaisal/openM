@@ -6,26 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from .api import (
-    agents,
-    audit,
-    catalog,
-    changes,
-    datasets,
-    findings,
-    health,
-    llm,
-    ontology,
-    overview,
-    policies,
-    quality,
-    rag,
-    recommendations,
-    scans,
-    settings as settings_router,
-    sources,
-    tools,
-)
+from .api import audit, ontology, proposals, rag, settings as settings_router, sources
 from .config import settings
 from .db import init_db
 
@@ -37,17 +18,18 @@ async def lifespan(app: FastAPI):
 
     scheduler.start()
     yield
-    from .services import rag
+    from .services import rag as rag_service
 
-    rag.close()
+    rag_service.close()
 
 
 app = FastAPI(
     title=settings.app_name,
     version=settings.version,
     description=(
-        "Agentic metadata management layer around OpenMetadata — observe, "
-        "investigate, recommend, approve and audit metadata improvements."
+        "Build and maintain an organisation-wide ontology: agents read your sources and "
+        "propose concepts and relations, people review them, and each section is "
+        "published as an Apache Ossie document."
     ),
     lifespan=lifespan,
 )
@@ -62,22 +44,10 @@ app.add_middleware(
 
 for router in (
     ontology.router,
-    overview.router,
-    health.router,
-    findings.router,
-    recommendations.router,
-    agents.router,
-    changes.router,
-    policies.router,
-    audit.router,
-    scans.router,
-    catalog.router,
-    datasets.router,
+    proposals.router,
     sources.router,
-    tools.router,
-    llm.router,
     rag.router,
-    quality.router,
+    audit.router,
     settings_router.router,
 ):
     app.include_router(router)
@@ -85,12 +55,7 @@ for router in (
 
 @app.get("/")
 def root() -> dict:
-    return {
-        "app": settings.app_name,
-        "version": settings.version,
-        "docs": "/docs",
-        "catalog_backend": settings.catalog_backend,
-    }
+    return {"app": settings.app_name, "version": settings.version, "docs": "/docs"}
 
 
 @app.get("/api/ping")

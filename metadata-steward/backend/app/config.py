@@ -49,8 +49,6 @@ class Settings:
         "OPENMETADATA_EMAIL", "admin@open-metadata.org"
     )
     openmetadata_password: str = os.getenv("OPENMETADATA_PASSWORD", "admin")
-    # "demo" (seeded local catalog) | "openmetadata"
-    catalog_backend: str = os.getenv("CATALOG_BACKEND", "openmetadata")
 
     # LLM
     openai_api_key: str | None = os.getenv("OPENAI_API_KEY")
@@ -59,8 +57,8 @@ class Settings:
     # Azure OpenAI / proxy that is not blocked, e.g. when Zscaler blocks the
     # default api.openai.com audio transcription endpoint.
     openai_base_url: str = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
-    # "heuristic" (no key required) | "openai"
-    llm_provider: str = os.getenv("LLM_PROVIDER", "openai")
+    # "auto" (OpenAI when a key is set, else heuristic) | "openai" | "heuristic"
+    llm_provider: str = os.getenv("LLM_PROVIDER", "auto")
 
     # Audio/video transcription.
     # "auto" = try OpenAI (whisper-1) then fall back to local Whisper;
@@ -68,11 +66,6 @@ class Settings:
     transcription_provider: str = os.getenv("TRANSCRIPTION_PROVIDER", "auto")
     # Local Whisper model size: tiny | base | small | medium | large-v3
     whisper_model: str = os.getenv("WHISPER_MODEL", "base")
-
-    # Default action modes (conservative by default)
-    default_description_mode: str = os.getenv(
-        "DEFAULT_DESCRIPTION_MODE", "REQUIRE_APPROVAL"
-    )
 
 
 settings = Settings()

@@ -62,6 +62,7 @@ export interface EvidenceOut {
   id: string;
   source_kind: string;
   source_ref: string | null;
+  source_name?: string | null;
   quote: string | null;
   location: string | null;
   score: number | null;
@@ -185,9 +186,11 @@ export class ApiError extends Error {
 
 const BASE = "/api/ontology";
 
-async function call<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${BASE}${path}`, {
-    headers: { "Content-Type": "application/json" },
+/** Fetch `/api${path}`, raising ApiError with the server's message on failure. */
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const isForm = typeof FormData !== "undefined" && init?.body instanceof FormData;
+  const res = await fetch(`/api${path}`, {
+    headers: isForm ? undefined : { "Content-Type": "application/json" },
     ...init,
   });
   if (!res.ok) {
@@ -213,7 +216,9 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   return (type.includes("json") ? res.json() : res.text()) as Promise<T>;
 }
 
-const json = (method: string, body: unknown): RequestInit => ({
+const call = <T,>(path: string, init?: RequestInit) => request<T>(`/ontology${path}`, init);
+
+export const json = (method: string, body: unknown): RequestInit => ({
   method,
   body: JSON.stringify(body),
 });

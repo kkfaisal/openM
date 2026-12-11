@@ -1,305 +1,231 @@
-import { useState } from "react";
+// One source: what was read, what the agents did, and what they suggested.
+import { useCallback, useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import {
-  ArrowLeft,
-  Cable,
-  Clock,
-  FileText,
-  Loader2,
-  RefreshCw,
-  Save,
-  Sparkles,
-  Trash2,
-} from "lucide-react";
-import { api } from "../api";
+import { ChevronDown, ChevronRight, FileText, RefreshCw, Trash2 } from "lucide-react";
+import { api, type SourceDetail as Detail, type SourceDocument } from "../api";
+import { apiMessage, ontologyApi, type OntSection } from "../ontologyApi";
+import { useToast } from "../components/Toast";
+import { refreshNav } from "../components/Layout";
 import { EmptyState, Loading } from "../components/ui";
-import { useAsync } from "../lib/useAsync";
-import { kindLabel } from "./Sources";
-import type { ExtractedFact } from "../types";
+import { fmtDate, relTime } from "../lib/format";
+import { KIND_META, StatusPill } from "./Sources";
 
-const CATEGORY_COLORS: Record<string, string> = {
-  description: "field",
-  classification: "sev-HIGH",
-  owner: "mode-INFORMATION_ONLY",
-  domain: "mode-REQUIRE_APPROVAL",
-  glossary: "status-RESOLVED",
-  lineage: "field",
-  general: "sev-MEDIUM",
+const EXTRACTOR_LABEL: Record<string, string> = {
+  llm: "Language model",
+  heuristic: "Sentence patterns (no language model)",
+  glossary: "Glossary import",
 };
 
 export default function SourceDetail() {
-  const { id } = useParams<{ id: string }>();
-  const navigate = useNavigate();
-  const { data, loading, error, reload } = useAsync(
-    () => api.source(id ?? ""),
-    [id]
-  );
-  const [busy, setBusy] = useState<"extract" | "delete" | "sync" | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const { id = "" } = useParams();
+  const nav = useNavigate();
+  const toast = useToast();
+  const [s, setS] = useState<Detail | null>(null);
+  const [docs, setDocs] = useState<SourceDocument[] | null>(null);
   const [showDocs, setShowDocs] = useState(false);
-  const [scheduleEnabled, setScheduleEnabled] = useState(data?.schedule_enabled ?? false);
-  const [interval, setIntervalMin] = useState(data?.interval_minutes ?? 60);
-  const [savingSchedule, setSavingSchedule] = useState(false);
+  const [sections, setSections] = useState<OntSection[]>([]);
+  const [error, setError] = useState<string | null>(null);
 
-  if (loading) return <Loading />;
-  if (error || !data) return <EmptyState text={error ?? "Source not found"} />;
+  const load = useCallback(() => {
+    api
+      .source(id)
+      .then(setS)
+      .catch((e) => setError(apiMessage(e)));
+  }, [id]);
 
-  const sourceId = data.id;
-  const isApi = data.connection === "api";
+  useEffect(() => {
+    load();
+    ontologyApi.sections().then(setSections).catch(() => {});
+  }, [load]);
 
-  function errText(e: unknown): string {
-    const raw = e instanceof Error ? e.message : String(e);
-    const m = raw.match(/"detail"\s*:\s*"([^"]+)"/);
-    return m ? m[1] : raw;
-  }
+  useEffect(() => {
+    if (!s || !["PENDING", "PROCESSING", "INGESTED"].includes(s.status)) return;
+    const t = window.setTimeout(() => {
+      load();
+      refreshNav();
+    }, 1500);
+    return () => window.clearTimeout(t);
+  }, [s, load]);
 
-  async function extract() {
-    setBusy("extract");
-    setActionError(null);
+  useEffect(() => {
+    if (showDocs && !docs) api.sourceDocuments(id).then(setDocs).catch(() => setDocs([]));
+  }, [showDocs, docs, id]);
+
+  if (error) return <EmptyState text={error} />;
+  if (!s) return <Loading />;
+  const source = s;
+  const meta = KIND_META[source.kind] ?? { label: source.kind, icon: FileText };
+  const run = source.runs[0];
+  const pending = source.proposals_by_status.PENDING ?? 0;
+
+  async function reprocess() {
     try {
-      await api.extractSource(sourceId);
-      reload();
+      setS(await api.processSource(source.id).then(() => api.source(source.id)));
+      toast("info", "Reading again", "New suggestions will appear in Review; anything already decided won't be repeated.");
     } catch (e) {
-      setActionError(errText(e));
-    } finally {
-      setBusy(null);
+      toast("error", "Couldn't start", apiMessage(e));
     }
   }
 
-  async function syncNow() {
-    setBusy("sync");
-    setActionError(null);
+  async function sync() {
     try {
-      await api.syncSource(sourceId);
-      reload();
+      await api.syncSource(source.id);
+      load();
+      toast("info", "Checking for new messages");
     } catch (e) {
-      setActionError(errText(e));
-    } finally {
-      setBusy(null);
+      toast("error", "Couldn't sync", apiMessage(e));
     }
   }
 
-  async function saveSchedule() {
-    setSavingSchedule(true);
-    setActionError(null);
+  async function setSection(key: string) {
     try {
-      await api.setSourceSchedule(sourceId, scheduleEnabled, interval);
-      reload();
+      await api.updateSource(source.id, { section: key });
+      load();
     } catch (e) {
-      setActionError(errText(e));
-    } finally {
-      setSavingSchedule(false);
+      toast("error", "Couldn't update", apiMessage(e));
     }
   }
 
   async function remove() {
-    if (!confirm("Delete this source and its extracted facts?")) return;
-    setBusy("delete");
+    if (!window.confirm(`Remove "${source.name}"? Its pending suggestions go too; approved concepts stay.`)) return;
     try {
-      await api.deleteSource(sourceId);
-      navigate("/sources");
+      await api.deleteSource(source.id);
+      toast("success", "Source removed", source.name);
+      refreshNav();
+      nav("/sources");
     } catch (e) {
-      setActionError(errText(e));
-      setBusy(null);
+      toast("error", "Couldn't remove", apiMessage(e));
     }
   }
 
   return (
-    <div>
-      <Link to="/sources" className="btn btn-sm" style={{ marginBottom: 12 }}>
-        <ArrowLeft size={15} /> Back to ingestions
-      </Link>
-
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-          <Cable size={20} color="#7b5fc7" />
-          <div style={{ flex: 1, minWidth: 160 }}>
-            <div className="card-title" style={{ fontSize: 17 }}>{data.name}</div>
-            <div className="card-sub">
-              <span className="badge field">{kindLabel(data.kind)}</span>{" "}
-              <span className="badge sev-MEDIUM">{data.status}</span> ·{" "}
-              {data.document_count} documents · {data.fact_count} facts
-            </div>
-          </div>
-          {isApi && (
-            <button className="btn btn-sm" onClick={syncNow} disabled={busy !== null}>
-              {busy === "sync" ? <Loader2 size={15} className="spinner" /> : <RefreshCw size={15} />}
-              Sync now
-            </button>
-          )}
-          <button className="btn btn-sm" onClick={extract} disabled={busy !== null}>
-            {busy === "extract" ? <Loader2 size={15} className="spinner" /> : <RefreshCw size={15} />}
-            Re-extract
-          </button>
-          <button className="btn btn-sm" onClick={remove} disabled={busy !== null}>
-            {busy === "delete" ? <Loader2 size={15} /> : <Trash2 size={15} />}
-            Delete
-          </button>
+    <div className="onto-page">
+      <div className="card">
+        <div className="onto-crumbs">
+          <Link to="/sources">Sources</Link> / <span>{source.name}</span>
         </div>
-
-        {data.error && (
-          <div style={{ marginTop: 12, background: "#fbe8e6", border: "1px solid #eec9c6", borderRadius: 8, padding: "8px 10px", color: "#c14a43", fontSize: 12.5 }}>
-            {data.error}
+        <div className="onto-title-row">
+          <h2>
+            <meta.icon size={20} /> {source.name} <StatusPill s={source} />
+          </h2>
+          <div className="onto-actions">
+            {pending > 0 && (
+              <Link className="btn btn-primary btn-sm" to={`/review?source=${source.id}`}>
+                Review {pending} suggestion{pending === 1 ? "" : "s"}
+              </Link>
+            )}
+            {source.connection === "api" && (
+              <button className="btn btn-sm" onClick={sync}>
+                <RefreshCw size={14} /> Check for new messages
+              </button>
+            )}
+            <button className="btn btn-sm" onClick={reprocess}>
+              <RefreshCw size={14} /> Read again
+            </button>
+            <button className="btn btn-ghost btn-sm" onClick={remove} aria-label="Remove source">
+              <Trash2 size={14} />
+            </button>
           </div>
-        )}
-        {actionError && (
-          <div style={{ marginTop: 12, background: "#fbe8e6", border: "1px solid #eec9c6", borderRadius: 8, padding: "8px 10px", color: "#c14a43", fontSize: 12.5 }}>
-            {actionError}
-          </div>
-        )}
+        </div>
+        <div className="onto-meta">
+          <span>{meta.label}</span>
+          <span>
+            {source.document_count} part{source.document_count === 1 ? "" : "s"}
+            {source.chunks != null ? ` · ${source.chunks} searchable passages` : ""}
+          </span>
+          {source.extractor && <span>Read by: {EXTRACTOR_LABEL[source.extractor] ?? source.extractor}</span>}
+          <span>Added {relTime(source.created_at)}</span>
+          {source.last_processed_at && <span>Last read {relTime(source.last_processed_at)}</span>}
+          <span>
+            New concepts go to{" "}
+            <select className="select src-inline-select" value={source.section ?? ""} onChange={(e) => setSection(e.target.value)}>
+              <option value="">agents decide</option>
+              {sections.map((x) => (
+                <option key={x.key} value={x.key}>
+                  {x.name}
+                </option>
+              ))}
+            </select>
+          </span>
+        </div>
+        {source.status === "ERROR" && source.error && <div className="onto-error" style={{ marginTop: 12 }}>{source.error}</div>}
       </div>
 
-      {isApi && (
-        <div className="card" style={{ marginBottom: 16 }}>
-          <div className="card-header">
-            <Clock size={17} color="#7b5fc7" />
-            <div>
-              <div className="card-title">CDC &amp; scheduling</div>
-              <div className="card-sub">
-                Pull only new messages since the last sync (change data capture)
+      <div className="onto-concept-grid">
+        <div className="onto-col">
+          <div className="card">
+            <div className="card-header">
+              <div>
+                <div className="card-title">What the agents did</div>
+                <div className="card-sub">{run ? `Run started ${fmtDate(run.started_at)}` : "Waiting to start"}</div>
               </div>
             </div>
-          </div>
-
-          <div style={{ display: "flex", gap: 16, flexWrap: "wrap", margin: "8px 0 12px", fontSize: 12.5 }}>
-            <span>
-              <span className="muted">Last sync:</span>{" "}
-              {data.last_sync_at ? new Date(data.last_sync_at).toLocaleString() : "never"}
-            </span>
-            {scheduleEnabled && (
-              <span>
-                <span className="muted">Next sync:</span>{" "}
-                {data.next_sync_at ? new Date(data.next_sync_at).toLocaleString() : "—"}
-              </span>
-            )}
-          </div>
-
-          <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 600 }}>
-              <input
-                type="checkbox"
-                checked={scheduleEnabled}
-                onChange={(e) => setScheduleEnabled(e.target.checked)}
-              />
-              Schedule automatic syncs
-            </label>
-            <label className="muted" style={{ fontSize: 12.5 }}>
-              every{" "}
-              <input
-                className="input"
-                type="number"
-                min={1}
-                style={{ width: 72, display: "inline-block", margin: "0 4px" }}
-                value={interval}
-                onChange={(e) => setIntervalMin(Math.max(1, Number(e.target.value) || 60))}
-                disabled={!scheduleEnabled}
-              />{" "}
-              minutes
-            </label>
-            <button className="btn btn-success btn-sm" onClick={saveSchedule} disabled={savingSchedule}>
-              {savingSchedule ? <Loader2 size={15} className="spinner" /> : <Save size={15} />}
-              Save schedule
-            </button>
-            {scheduleEnabled && (
-              <span className="badge status-RESOLVED">Scheduled</span>
-            )}
-          </div>
-          <p className="muted" style={{ fontSize: 12, margin: "10px 0 0" }}>
-            Uses a stored cursor/watermark, so each scheduled run downloads only
-            messages that are new since the previous sync.
-          </p>
-        </div>
-      )}
-
-      {data.summary && (
-        <div className="card" style={{ marginBottom: 16 }}>
-          <div className="card-header">
-            <Sparkles size={17} color="#7b5fc7" />
-            <div>
-              <div className="card-title">AI summary</div>
-              <div className="card-sub">What this source reveals about your metadata</div>
-            </div>
-          </div>
-          <p style={{ fontSize: 13.5, margin: "8px 0" }}>{data.summary.summary}</p>
-          {data.summary.key_points.length > 0 && (
-            <>
-              <div className="flag" style={{ margin: "8px 0 6px" }}>KEY POINTS</div>
-              <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13 }}>
-                {data.summary.key_points.map((k, i) => (
-                  <li key={i} style={{ marginBottom: 4 }}>{k}</li>
+            {run ? (
+              <ol className="src-steps">
+                {run.steps.map((st, i) => (
+                  <li key={i} className={`src-step src-step-${st.step}`}>
+                    <span className="src-step-name">{st.step}</span>
+                    <span>{st.detail}</span>
+                  </li>
                 ))}
-              </ul>
-            </>
-          )}
-          <div className="muted" style={{ fontSize: 11, marginTop: 8 }}>
-            Generated by {data.summary.provider === "openai" ? "OpenAI" : "heuristic"} at{" "}
-            {new Date(data.summary.generated_at).toLocaleString()}
-          </div>
-        </div>
-      )}
-
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="card-header">
-          <Sparkles size={17} color="#d9a13f" />
-          <div>
-            <div className="card-title">Extracted metadata facts</div>
-            <div className="card-sub">
-              The structured knowledge fed into table &amp; column descriptions and classifications
-            </div>
-          </div>
-        </div>
-        {data.facts.length === 0 ? (
-          <div className="muted" style={{ fontSize: 13 }}>No facts extracted yet — click "Re-extract".</div>
-        ) : (
-          data.facts.map((f) => <FactRow key={f.id} fact={f} />)
-        )}
-      </div>
-
-      <div className="card">
-        <button
-          className="btn btn-sm"
-          onClick={() => setShowDocs((v) => !v)}
-          style={{ marginBottom: 8 }}
-        >
-          <FileText size={15} /> {showDocs ? "Hide" : "Show"} raw documents ({data.documents.length})
-        </button>
-        {showDocs && (
-          <div>
-            {data.documents.length === 0 ? (
-              <div className="muted">No documents.</div>
+                {run.steps.length === 0 && <li className="muted">Working…</li>}
+              </ol>
             ) : (
-              data.documents.map((d) => (
-                <div key={d.id} style={{ borderTop: "1px dashed #e4dcf1", padding: "8px 0", fontSize: 12.5 }}>
-                  <div className="muted" style={{ fontSize: 11 }}>
-                    {d.author ?? "—"} · {d.channel ?? "—"} · {d.ts ? new Date(d.ts).toLocaleString() : ""}
-                  </div>
-                  <div style={{ whiteSpace: "pre-wrap" }}>{d.content}</div>
-                </div>
-              ))
+              <p className="muted onto-small">Nothing yet.</p>
             )}
           </div>
-        )}
-      </div>
-    </div>
-  );
-}
 
-function FactRow({ fact }: { fact: ExtractedFact }) {
-  return (
-    <div style={{ borderTop: "1px dashed #e4dcf1", padding: "10px 0" }}>
-      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 4 }}>
-        <span className={`badge ${CATEGORY_COLORS[fact.category] ?? "field"}`}>{fact.category}</span>
-        {fact.entity && <span className="mono-chip">{fact.entity}</span>}
-        <span className="muted" style={{ fontSize: 11 }}>
-          confidence {Math.round(fact.confidence * 100)}%
-        </span>
-      </div>
-      <div style={{ fontSize: 13 }}>{fact.statement}</div>
-      {fact.evidence_text && (
-        <div className="muted" style={{ fontSize: 12, marginTop: 4, fontStyle: "italic" }}>
-          “…{fact.evidence_text}…”
+          <div className="card">
+            <button className="src-docs-toggle" onClick={() => setShowDocs(!showDocs)}>
+              {showDocs ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+              <span className="card-title">What was read</span>
+              <span className="muted onto-small">{source.document_count} part(s)</span>
+            </button>
+            {showDocs &&
+              (!docs ? (
+                <Loading />
+              ) : docs.length === 0 ? (
+                <p className="muted onto-small">No content.</p>
+              ) : (
+                <div className="src-docs">
+                  {docs.map((d) => (
+                    <div key={d.id} className="src-doc">
+                      <div className="muted onto-small">
+                        {[d.author, d.channel, d.ts ? fmtDate(d.ts) : null].filter(Boolean).join(" · ") || d.kind}
+                      </div>
+                      <div className="src-doc-text">{d.content}</div>
+                    </div>
+                  ))}
+                </div>
+              ))}
+          </div>
         </div>
-      )}
+
+        <div className="onto-col">
+          <div className="card">
+            <div className="card-title">Suggestions</div>
+            <div className="src-counts">
+              {(["PENDING", "APPROVED", "REJECTED", "SUPERSEDED"] as const).map((k) => (
+                <div key={k}>
+                  <b>{source.proposals_by_status[k] ?? 0}</b>
+                  <span className="muted">{k === "PENDING" ? "to review" : k.toLowerCase()}</span>
+                </div>
+              ))}
+            </div>
+            {pending > 0 ? (
+              <Link className="btn btn-primary btn-sm" to={`/review?source=${source.id}`}>
+                Open in Review
+              </Link>
+            ) : (
+              <p className="muted onto-small">
+                {source.status === "PROCESSED"
+                  ? "Nothing waiting. Concepts this source confirmed got it added as evidence."
+                  : "Suggestions appear here once the source is read."}
+              </p>
+            )}
+          </div>
+        </div>
+      </div>
     </div>
   );
 }

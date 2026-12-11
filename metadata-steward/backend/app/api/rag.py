@@ -1,4 +1,4 @@
-"""Knowledge base (RAG) exploration endpoints."""
+"""Knowledge API: search source passages and ask questions of the ontology."""
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -6,143 +6,111 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from ..db import get_db
-from ..models import MetadataSource
+from ..models import Source
+from ..services import ontology as onto
 from ..services import rag
 from ..services.llm import get_llm
 
-router = APIRouter(prefix="/api/rag", tags=["rag"])
+router = APIRouter(prefix="/api/knowledge", tags=["knowledge"])
 
 
-class AskRequest(BaseModel):
-    question: str
-    dataset_key: str | None = None
-    source_id: str | None = None
-    k: int = 6
-
-
-def _unavailable(e: Exception) -> HTTPException:
-    return HTTPException(status_code=503, detail=f"Knowledge base unavailable: {e}")
+def _guard(fn):  # noqa: ANN001
+    try:
+        return fn()
+    except rag.RagUnavailable as e:
+        raise HTTPException(503, str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(503, f"Search index unavailable: {e}") from e
 
 
 @router.get("/status")
-def status():
+def status() -> dict:
     return rag.status()
 
 
-@router.get("/sources")
-def sources(db: Session = Depends(get_db)):
-    """Every ingested source with its indexed chunk count, grouped by dataset."""
-    out: dict[str, dict] = {}
-    try:
-        ready = rag.status()["ready"]
-    except Exception:  # noqa: BLE001
-        ready = False
-    for s in db.query(MetadataSource).order_by(MetadataSource.dataset_key, MetadataSource.name):
-        ds = out.setdefault(s.dataset_key, {"dataset_key": s.dataset_key, "chunks": 0, "sources": []})
-        chunks = docs = facts = 0
-        if ready:
-            try:
-                docs = rag.count(source_id=s.id, kind="document")
-                facts = rag.count(source_id=s.id, kind="fact")
-                chunks = docs + facts
-            except Exception:  # noqa: BLE001
-                pass
-        ds["chunks"] += chunks
-        ds["sources"].append(
-            {
-                "id": s.id,
-                "name": s.name,
-                "kind": s.kind,
-                "status": s.status,
-                "document_count": s.document_count,
-                "fact_count": s.fact_count,
-                "chunks": chunks,
-                "document_chunks": docs,
-                "fact_chunks": facts,
-                "index_error": ((s.config or {}).get("rag") or {}).get("error"),
-                "updated_at": s.updated_at,
-            }
-        )
-    return list(out.values())
-
-
 @router.get("/search")
-def search(
-    q: str,
-    dataset_key: str | None = None,
-    source_id: str | None = None,
-    kind: str | None = None,
-    entity: str | None = None,
-    k: int = 10,
-    min_score: float = 0.0,
-):
-    try:
-        hits = rag.search(
-            q,
-            dataset_key=dataset_key,
-            source_id=source_id,
-            kind=kind,
-            entity=entity,
-            k=min(max(k, 1), 50),
-            min_score=min_score,
-        )
-    except Exception as e:  # noqa: BLE001
-        raise _unavailable(e) from e
-    return {"query": q, "hits": [h.as_dict() for h in hits], "min_score_default": rag.MIN_SCORE}
+def search(q: str, section: str | None = None, source_id: str | None = None, concept: str | None = None, k: int = 10) -> dict:
+    hits = _guard(lambda: rag.search(q, section=section, source_id=source_id, concept=concept, k=min(k, 50), min_score=0.0))
+    concepts = _guard(lambda: rag.similar_concepts(q, k=5, min_score=0.55))
+    return {"passages": [h.as_dict() for h in hits], "concepts": [c.as_dict() for c in concepts]}
 
 
 @router.get("/chunks")
-def chunks(
-    dataset_key: str | None = None,
-    source_id: str | None = None,
-    kind: str | None = None,
-    entity: str | None = None,
-    limit: int = 50,
-    offset: str | None = None,
-):
-    try:
-        hits, nxt = rag.browse(
-            dataset_key=dataset_key,
-            source_id=source_id,
-            kind=kind,
-            entity=entity,
-            limit=min(max(limit, 1), 200),
-            offset=offset,
-        )
-    except Exception as e:  # noqa: BLE001
-        raise _unavailable(e) from e
-    return {"items": [h.as_dict() for h in hits], "next_offset": nxt}
+def chunks(section: str | None = None, source_id: str | None = None, concept: str | None = None, limit: int = 50, offset: str | None = None) -> dict:
+    hits, nxt = _guard(lambda: rag.browse(section=section, source_id=source_id, concept=concept, limit=min(limit, 200), offset=offset))
+    return {"items": [h.as_dict() for h in hits], "next": nxt}
+
+
+class AskIn(BaseModel):
+    question: str
+    section: str | None = None
+
+
+def _concept_passage(db: Session, name: str) -> dict | None:
+    c = onto.find_concept(db, name)
+    if not c:
+        return None
+    lines = [f"{c.name} ({'value type' if c.kind == 'VALUE' else 'concept'} in section {c.section.name})"]
+    if c.definition:
+        lines.append(f"Definition: {c.definition}")
+    if c.synonyms:
+        lines.append(f"Also called: {', '.join(c.synonyms)}")
+    parents = onto.parents_of(db, c.id)
+    if parents:
+        lines.append("Is a kind of: " + ", ".join(p.name for p in parents))
+    children = onto.children_of(db, c.id)
+    if children:
+        lines.append("Kinds of it: " + ", ".join(ch.name for ch in children))
+    sentences = [r.verbalizations[0] for r in onto.relations_of(db, c.id) if r.verbalizations]
+    sentences += [r.verbalizations[0] for r in onto.incoming_relations(db, c.id) if r.verbalizations]
+    if sentences:
+        lines.append("Facts: " + "; ".join(s.replace("{", "").replace("}", "") for s in sentences[:15]))
+    return {"text": "\n".join(lines), "label": f"Ontology: {c.name}", "kind": "concept", "concept": c.name, "section": c.section.key}
 
 
 @router.post("/ask")
-def ask(body: AskRequest):
-    if not body.question.strip():
-        raise HTTPException(status_code=400, detail="Ask a question.")
+def ask(body: AskIn, db: Session = Depends(get_db)) -> dict:
+    q = body.question.strip()
+    if not q:
+        raise HTTPException(400, "Ask a question.")
+    passages: list[dict] = []
+    # 1. The ontology itself: concepts named in the question or semantically close.
+    names = [h.concept.name for h in onto.search_concepts(db, q, limit=3)]
     try:
-        hits = rag.search(
-            body.question,
-            dataset_key=body.dataset_key,
-            source_id=body.source_id,
-            k=min(max(body.k, 1), 12),
-        )
-    except Exception as e:  # noqa: BLE001
-        raise _unavailable(e) from e
-    citations = [h.as_dict() for h in hits]
+        names += [m.name for m in rag.similar_concepts(q, k=4, min_score=0.6)]
+    except Exception:  # noqa: BLE001
+        pass
+    words = {w.strip("?,.!").lower() for w in q.split()}
+    for w in words:
+        hit = onto.find_concept(db, w)
+        if hit:
+            names.append(hit.name)
+    for name in list(dict.fromkeys(names))[:5]:
+        p = _concept_passage(db, name)
+        if p:
+            passages.append(p)
+    # 2. Source passages.
     try:
-        answer = get_llm().answer_question(question=body.question, passages=citations)
-        mode = "generative"
-    except Exception as e:  # noqa: BLE001 — fall back to extractive
-        from ..services.llm import LLMProvider
-
-        answer = LLMProvider.answer_question(None, question=body.question, passages=citations)  # type: ignore[arg-type]
-        mode = f"extractive ({e})"
-    return {"question": body.question, "answer": answer, "citations": citations, "mode": mode}
+        for h in rag.search(q, section=body.section, k=5):
+            d = h.as_dict()
+            d["label"] = f"Source: {d.get('source_name')}"
+            passages.append(d)
+    except Exception:  # noqa: BLE001
+        pass
+    llm = get_llm()
+    answer = llm.answer_question(question=q, passages=passages)
+    return {"answer": answer, "provider": llm.name, "passages": passages}
 
 
 @router.post("/reindex")
-def reindex(dataset_key: str | None = None, db: Session = Depends(get_db)):
-    try:
-        result = rag.reindex_all(db, dataset_key)
-    except Exception as e:  # noqa: BLE001
-        raise _unavailable(e) from e
-    return {"sources": len(result), "chunks": sum(result.values())}
+def reindex(db: Session = Depends(get_db)) -> dict:
+    def run() -> dict:
+        n_sources = 0
+        chunks = 0
+        for s in db.query(Source).all():
+            chunks += rag.index_source(db, s)
+            n_sources += 1
+        db.commit()
+        return {"sources": n_sources, "chunks": chunks, "concepts": rag.reindex_concepts(db)}
+
+    return _guard(run)
