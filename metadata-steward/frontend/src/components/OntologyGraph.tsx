@@ -6,8 +6,47 @@ import type { GraphData, GraphEdge, GraphNode } from "../ontologyApi";
 type P = { x: number; y: number; vx: number; vy: number; pinned: boolean };
 type View = { x: number; y: number; k: number };
 
-const NODE_H = 30;
-const nodeW = (n: GraphNode) => Math.max(64, n.name.length * 7.4 + 26);
+// ----- node card geometry -----
+const HEAD_H = 28;
+const SUB_H = 14;
+const ROW_H = 16;
+const MAX_ROWS = 6;
+const MAX_W = 250;
+
+type Card = { w: number; h: number; sub: string | null; rows: { key: boolean; name: string; type: string | null }[]; more: number };
+
+function clip(text: string, max: number) {
+  return text.length > max ? text.slice(0, max - 1) + "…" : text;
+}
+
+function card(n: GraphNode, parents: string[]): Card {
+  const sub =
+    parents.length > 0
+      ? `kind of ${parents.join(", ")}`
+      : n.kind === "VALUE"
+      ? `value · ${n.base ?? "String"}`
+      : null;
+  const attrs = [...n.attributes].sort((a, b) => Number(!!b.identifying) - Number(!!a.identifying));
+  const rows = attrs.slice(0, MAX_ROWS).map((a) => ({ key: !!a.identifying, name: clip(a.name, 22), type: a.type ? clip(a.type, 18) : null }));
+  const more = Math.max(0, attrs.length - MAX_ROWS);
+  const textW = Math.max(
+    n.name.length * 7.6 + 30,
+    sub ? clip(sub, 34).length * 6.1 + 22 : 0,
+    ...rows.map((r) => (r.name.length + (r.type ? r.type.length + 3 : 0)) * 6.3 + (r.key ? 14 : 0) + 24)
+  );
+  const w = Math.min(MAX_W, Math.max(rows.length ? 120 : 70, textW));
+  const h = HEAD_H + (sub ? SUB_H : 0) + (rows.length ? rows.length * ROW_H + 8 + (more ? ROW_H : 0) : 0) + (sub && !rows.length ? 4 : 0);
+  return { w, h, sub: sub ? clip(sub, 34) : null, rows, more };
+}
+
+// ----- gentle idle motion -----
+function phase(id: string) {
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619);
+  return ((h >>> 0) % 6283) / 1000;
+}
+const FLOAT_AMP = 3.2; // px
+const FLOAT_MAX_NODES = 220;
 
 export interface OntologyGraphProps {
   data: GraphData;
@@ -45,6 +84,40 @@ export default function OntologyGraph({ data, height = 560, selected, onSelect, 
     return m;
   }, [data]);
 
+  const cards = useMemo(() => {
+    const parents = new Map<string, string[]>();
+    for (const e of data.edges)
+      if (e.type === "extends") parents.set(e.source, [...(parents.get(e.source) ?? []), byId.get(e.target)?.name ?? "?"]);
+    return new Map(data.nodes.map((n) => [n.id, card(n, parents.get(n.id) ?? [])]));
+  }, [data, byId]);
+  const size = (id: string) => cards.get(id) ?? { w: 80, h: HEAD_H };
+
+  // Idle float: a slow per-node drift, applied to both nodes and edge ends.
+  const [time, setTime] = useState(0);
+  const floating = data.nodes.length <= FLOAT_MAX_NODES;
+  useEffect(() => {
+    if (!floating || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    let id = 0;
+    let last = 0;
+    const tick = (t: number) => {
+      if (t - last > 33) {
+        last = t;
+        setTime(t / 1000);
+      }
+      id = requestAnimationFrame(tick);
+    };
+    id = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(id);
+  }, [floating]);
+  const phases = useMemo(() => new Map(data.nodes.map((n) => [n.id, phase(n.id)])), [data]);
+  const at = (id: string) => {
+    const p = pos.current.get(id);
+    if (!p) return null;
+    if (!floating || time === 0 || drag.current?.id === id) return p;
+    const ph = phases.get(id) ?? 0;
+    return { x: p.x + Math.sin(time * 0.9 + ph) * FLOAT_AMP, y: p.y + Math.cos(time * 0.7 + ph * 1.3) * FLOAT_AMP };
+  };
+
   // Parallel edges between the same pair get curved apart.
   const curve = useMemo(() => {
     const groups = new Map<string, GraphEdge[]>();
@@ -75,7 +148,9 @@ export default function OntologyGraph({ data, height = 560, selected, onSelect, 
           dy = Math.random() - 0.5;
           d2 = 1;
         }
-        const minD = (nodeW(nodes[i]) + nodeW(nodes[j])) / 2 + 16;
+        const si = size(nodes[i].id);
+        const sj = size(nodes[j].id);
+        const minD = (Math.hypot(si.w, si.h) + Math.hypot(sj.w, sj.h)) / 2 + 14;
         const f = (7000 / d2 + (d2 < minD * minD ? 0.6 : 0)) * a;
         const d = Math.sqrt(d2);
         pi.vx += (dx / d) * f;
@@ -92,7 +167,9 @@ export default function OntologyGraph({ data, height = 560, selected, onSelect, 
       const dx = t.x - s.x;
       const dy = t.y - s.y;
       const d = Math.sqrt(dx * dx + dy * dy) || 1;
-      const len = e.type === "extends" ? 130 : 190;
+      const ss = size(e.source);
+      const ts = size(e.target);
+      const len = (e.type === "extends" ? 90 : 140) + (Math.hypot(ss.w, ss.h) + Math.hypot(ts.w, ts.h)) / 4;
       const f = ((d - len) / d) * 0.06 * a;
       s.vx += dx * f;
       s.vy += dy * f;
@@ -122,7 +199,8 @@ export default function OntologyGraph({ data, height = 560, selected, onSelect, 
     }
     alpha.current = Math.max(0, a * 0.985 - 0.0005);
     return energy / Math.max(1, nodes.length);
-  }, [data]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data, cards]);
 
   const fit = useCallback(() => {
     const svg = svgRef.current;
@@ -135,15 +213,16 @@ export default function OntologyGraph({ data, height = 560, selected, onSelect, 
     for (const n of data.nodes) {
       const p = pos.current.get(n.id);
       if (!p) continue;
-      const w = nodeW(n) / 2;
-      minX = Math.min(minX, p.x - w);
-      maxX = Math.max(maxX, p.x + w);
-      minY = Math.min(minY, p.y - NODE_H);
-      maxY = Math.max(maxY, p.y + NODE_H);
+      const { w, h } = size(n.id);
+      minX = Math.min(minX, p.x - w / 2);
+      maxX = Math.max(maxX, p.x + w / 2);
+      minY = Math.min(minY, p.y - h / 2);
+      maxY = Math.max(maxY, p.y + h / 2);
     }
     const k = Math.min(1.4, Math.max(0.15, Math.min(width / (maxX - minX + 80), h / (maxY - minY + 80))));
     setView({ k, x: width / 2 - ((minX + maxX) / 2) * k, y: h / 2 - ((minY + maxY) / 2) * k });
-  }, [data]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data, cards]);
 
   // (Re)seed positions: keep known nodes where they are; new ones go near a neighbour.
   useEffect(() => {
@@ -282,20 +361,20 @@ export default function OntologyGraph({ data, height = 560, selected, onSelect, 
         onPointerLeave={onPointerUp}
       >
         <defs>
-          <marker id="og-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-            <path d="M0,0 L10,5 L0,10 z" fill="#9d8fc0" />
+          <marker id="og-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#b3a7d3" />
           </marker>
-          <marker id="og-arrow-lit" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <marker id="og-arrow-lit" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
             <path d="M0,0 L10,5 L0,10 z" fill="#5b3e9d" />
           </marker>
-          <marker id="og-extends" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="11" markerHeight="11" orient="auto">
-            <path d="M1,1 L11,6 L1,11 z" fill="#fff" stroke="#9d8fc0" strokeWidth="1.3" />
+          <marker id="og-extends" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="8" markerHeight="8" orient="auto">
+            <path d="M1,1 L11,6 L1,11 z" fill="#fff" stroke="#b3a7d3" strokeWidth="1.2" />
           </marker>
         </defs>
         <g transform={`translate(${view.x},${view.y}) scale(${view.k})`}>
           {data.edges.map((e) => {
-            const s = pos.current.get(e.source);
-            const t = pos.current.get(e.target);
+            const s = at(e.source);
+            const t = at(e.target);
             const sn = byId.get(e.source);
             const tn = byId.get(e.target);
             if (!s || !t || !sn || !tn) return null;
@@ -303,7 +382,7 @@ export default function OntologyGraph({ data, height = 560, selected, onSelect, 
             const dim = lit && !on;
             const bend = curve.get(e.id) ?? 0;
             const self = e.source === e.target;
-            const geo = self ? selfLoop(s, nodeW(sn)) : edgePath(s, t, nodeW(tn), bend);
+            const geo = self ? selfLoop(s, size(sn.id)) : edgePath(s, t, size(tn.id), bend);
             const showLabel = e.type === "relation" && (labels || on || hoverEdge === e.id) && view.k > 0.45;
             return (
               <g key={e.id} className={`og-edge ${dim ? "dim" : ""} ${on ? "lit" : ""}`} onPointerEnter={() => setHoverEdge(e.id)} onPointerLeave={() => setHoverEdge(null)}>
@@ -325,12 +404,15 @@ export default function OntologyGraph({ data, height = 560, selected, onSelect, 
               </g>
             );
           })}
-          {data.nodes.map((n) => {
-            const p = pos.current.get(n.id);
+          {data.nodes.map((n, idx) => {
+            const p = at(n.id);
             if (!p) return null;
-            const w = nodeW(n);
+            const c = size(n.id) as Card;
             const dim = lit && !lit.has(n.id);
             const color = n.color ?? "#7b5fc7";
+            const top = -c.h / 2;
+            const pill = !c.rows.length && !c.sub;
+            const bodyY = top + HEAD_H + (c.sub ? SUB_H : 0);
             return (
               <g
                 key={n.id}
@@ -344,25 +426,49 @@ export default function OntologyGraph({ data, height = 560, selected, onSelect, 
                   onOpen?.(n);
                 }}
               >
-                <rect
-                  x={-w / 2}
-                  y={-NODE_H / 2}
-                  width={w}
-                  height={NODE_H}
-                  rx={n.kind === "VALUE" ? 6 : NODE_H / 2}
-                  style={{ fill: n.kind === "VALUE" ? "#fff" : tint(color), stroke: color }}
-                />
-                <text textAnchor="middle" dy="0.35em">
-                  {n.name}
-                </text>
-                {n.attributes.length > 0 && (
-                  <g transform={`translate(${w / 2 - 4},${-NODE_H / 2 + 2})`}>
-                    <circle r="8" className="og-badge" style={{ fill: color }} />
-                    <text textAnchor="middle" dy="0.35em" className="og-badge-text">
-                      {n.attributes.length}
+                <g className="og-pop" style={{ animationDelay: `${Math.min(idx, 40) * 18}ms` }}>
+                  <rect
+                    className="og-box"
+                    x={-c.w / 2}
+                    y={top}
+                    width={c.w}
+                    height={c.h}
+                    rx={pill ? c.h / 2 : 9}
+                    style={{ fill: n.kind === "VALUE" ? "#fff" : tint(color, 0.88), stroke: color }}
+                  />
+                  {!pill && n.kind === "ENTITY" && (
+                    <path
+                      d={`M${-c.w / 2},${top + HEAD_H + (c.sub ? SUB_H : 0)} V${top + 9} a9,9 0 0 1 9,-9 H${c.w / 2 - 9} a9,9 0 0 1 9,9 V${top + HEAD_H + (c.sub ? SUB_H : 0)} Z`}
+                      style={{ fill: tint(color, 0.72) }}
+                      className="og-head"
+                    />
+                  )}
+                  <text className="og-name" textAnchor="middle" y={top + HEAD_H / 2} dy="0.35em">
+                    {n.name}
+                  </text>
+                  {c.sub && (
+                    <text className="og-sub" textAnchor="middle" y={top + HEAD_H - 2 + SUB_H / 2} dy="0.1em">
+                      {c.sub}
                     </text>
-                  </g>
-                )}
+                  )}
+                  {c.rows.length > 0 && (
+                    <>
+                      <line x1={-c.w / 2} x2={c.w / 2} y1={bodyY} y2={bodyY} className="og-divider" style={{ stroke: color }} />
+                      {c.rows.map((r, ri) => (
+                        <text key={ri} className="og-row" x={-c.w / 2 + 10} y={bodyY + 4 + ROW_H * ri + ROW_H / 2} dy="0.35em">
+                          {r.key && <tspan className="og-key">⚷ </tspan>}
+                          <tspan className="og-row-name">{r.name}</tspan>
+                          {r.type && <tspan className="og-row-type">{`  ${r.type}`}</tspan>}
+                        </text>
+                      ))}
+                      {c.more > 0 && (
+                        <text className="og-row og-more" x={-c.w / 2 + 10} y={bodyY + 4 + ROW_H * c.rows.length + ROW_H / 2} dy="0.35em">
+                          +{c.more} more
+                        </text>
+                      )}
+                    </>
+                  )}
+                </g>
               </g>
             );
           })}
@@ -404,16 +510,18 @@ export default function OntologyGraph({ data, height = 560, selected, onSelect, 
   );
 }
 
-function tint(hex: string) {
+function tint(hex: string, amount = 0.84) {
   const m = /^#?([0-9a-f]{6})$/i.exec(hex);
   if (!m) return "#f1ecfa";
   const v = parseInt(m[1], 16);
-  const mix = (c: number) => Math.round(c + (255 - c) * 0.84);
+  const mix = (c: number) => Math.round(c + (255 - c) * amount);
   return `rgb(${mix(v >> 16)},${mix((v >> 8) & 255)},${mix(v & 255)})`;
 }
 
 /** Path from s to the border of t's pill, optionally bent sideways. */
-function edgePath(s: { x: number; y: number }, t: { x: number; y: number }, tw: number, bend: number) {
+function edgePath(s: { x: number; y: number }, t: { x: number; y: number }, ts: { w: number; h: number }, bend: number) {
+  const tw = ts.w;
+  const th = ts.h;
   const dx = t.x - s.x;
   const dy = t.y - s.y;
   const d = Math.sqrt(dx * dx + dy * dy) || 1;
@@ -424,7 +532,7 @@ function edgePath(s: { x: number; y: number }, t: { x: number; y: number }, tw: 
   // Stop at the target's box edge (approximate along the incoming direction).
   const ix = t.x - cx;
   const iy = t.y - cy;
-  const scale = Math.min(Math.abs(ix) > 0.01 ? tw / 2 / Math.abs(ix) : Infinity, Math.abs(iy) > 0.01 ? NODE_H / 2 / Math.abs(iy) : Infinity, 1);
+  const scale = Math.min(Math.abs(ix) > 0.01 ? tw / 2 / Math.abs(ix) : Infinity, Math.abs(iy) > 0.01 ? th / 2 / Math.abs(iy) : Infinity, 1);
   const ex = t.x - ix * scale - (ix / (Math.hypot(ix, iy) || 1)) * 3;
   const ey = t.y - iy * scale - (iy / (Math.hypot(ix, iy) || 1)) * 3;
   const lx = 0.25 * s.x + 0.5 * cx + 0.25 * t.x;
@@ -432,8 +540,8 @@ function edgePath(s: { x: number; y: number }, t: { x: number; y: number }, tw: 
   return { d: `M${s.x},${s.y} Q${cx},${cy} ${ex},${ey}`, lx, ly };
 }
 
-function selfLoop(s: { x: number; y: number }, w: number) {
-  const x = s.x + w / 2 - 10;
-  const y = s.y - NODE_H / 2;
+function selfLoop(s: { x: number; y: number }, sz: { w: number; h: number }) {
+  const x = s.x + sz.w / 2 - 10;
+  const y = s.y - sz.h / 2;
   return { d: `M${x - 14},${y} C${x - 10},${y - 46} ${x + 40},${y - 30} ${x + 6},${y + 2}`, lx: x + 14, ly: y - 34 };
 }

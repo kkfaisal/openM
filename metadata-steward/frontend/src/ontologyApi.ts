@@ -198,7 +198,7 @@ export interface GraphNode {
   external: boolean;
   focus: boolean;
   degree: number;
-  attributes: { name: string; type: string | null; sentence: string | null }[];
+  attributes: { name: string; type: string | null; sentence: string | null; identifying?: boolean }[];
 }
 
 export interface GraphEdge {

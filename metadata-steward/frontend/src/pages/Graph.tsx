@@ -13,7 +13,7 @@ export default function Graph() {
   const section = params.get("section") ?? "";
   const concept = params.get("concept") ?? "";
   const depth = Number(params.get("depth") ?? 2);
-  const values = params.get("values") !== "0";
+  const values = params.get("values") === "1"; // by default value types appear as properties inside nodes
   const [sections, setSections] = useState<OntSection[]>([]);
   const [data, setData] = useState<GraphData | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -79,7 +79,7 @@ export default function Graph() {
         </div>
         <div className="og-tools">
           <label className="check onto-small">
-            <input type="checkbox" checked={values} onChange={(e) => set({ values: e.target.checked ? null : "0" })} /> Show value types
+            <input type="checkbox" checked={values} onChange={(e) => set({ values: e.target.checked ? "1" : null })} /> Value types as separate nodes
           </label>
           <div className="og-find">
             <input className="input" placeholder="Find a concept…" value={find} onChange={(e) => setFind(e.target.value)} />
@@ -135,11 +135,11 @@ export default function Graph() {
                 {selected.synonyms.length > 0 && <p className="muted onto-small">Also called: {selected.synonyms.join(", ")}</p>}
                 {selected.attributes.length > 0 && (
                   <>
-                    <div className="onto-subhead">Has</div>
+                    <div className="onto-subhead">Properties</div>
                     <ul className="og-attrs">
                       {selected.attributes.map((a, i) => (
                         <li key={i}>
-                          <span className="mono">{a.name}</span>
+                          <span className="mono">{a.identifying ? "🔑 " : ""}{a.name}</span>
                           {a.type && <span className="muted"> : {a.type}</span>}
                         </li>
                       ))}

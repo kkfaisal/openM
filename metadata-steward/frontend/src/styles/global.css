@@ -2290,29 +2290,40 @@ kbd { font-family: ui-monospace, monospace; font-size: 11px; padding: 1px 5px; b
 .og-legend i { display: inline-block; }
 .og-l-entity { width: 18px; height: 10px; border-radius: 6px; background: var(--primary-soft); border: 1.5px solid var(--primary); }
 .og-l-value { width: 18px; height: 10px; border-radius: 2px; background: #fff; border: 1.5px dashed var(--primary); }
-.og-l-rel { width: 18px; height: 0; border-top: 1.5px solid #9d8fc0; }
-.og-l-ext { width: 18px; height: 0; border-top: 1.5px dashed #9d8fc0; }
+.og-l-rel { width: 18px; height: 0; border-top: 1px solid #9d8fc0; }
+.og-l-ext { width: 18px; height: 0; border-top: 1px dashed #9d8fc0; }
 .og-empty { position: absolute; inset: 0; display: grid; place-items: center; font-size: 13px; pointer-events: none; }
 
 .og-node { cursor: pointer; transition: opacity 0.15s; }
-.og-node rect { stroke-width: 1.5; transition: stroke-width 0.12s; }
-.og-node text { font-size: 12.5px; font-weight: 600; fill: #2a2140; pointer-events: none; }
-.og-node.og-VALUE rect { stroke-dasharray: 4 3; }
-.og-node.og-VALUE text { font-weight: 500; font-style: italic; fill: #574c74; }
-.og-node:hover rect, .og-node.sel rect { stroke-width: 3; }
-.og-node.focus rect { stroke-width: 3; filter: drop-shadow(0 3px 8px rgba(91, 62, 157, 0.35)); }
-.og-node.sel rect { filter: drop-shadow(0 2px 6px rgba(91, 62, 157, 0.3)); }
+.og-box { stroke-width: 1.1; transition: stroke-width 0.15s, filter 0.2s; filter: drop-shadow(0 1px 2px rgba(60, 40, 110, 0.08)); }
+.og-node text { pointer-events: none; }
+.og-name { font-size: 12.5px; font-weight: 650; fill: #2a2140; }
+.og-sub { font-size: 10px; fill: #7a6f96; font-style: italic; }
+.og-divider { stroke-width: 0.7; opacity: 0.45; }
+.og-row { font-size: 10.5px; font-family: ui-monospace, "SF Mono", Menlo, monospace; fill: #3d3358; }
+.og-row-type { fill: #8a7fab; }
+.og-key { fill: #b07a12; font-family: inherit; }
+.og-more { fill: #8a7fab; font-style: italic; }
+.og-pop { animation: og-pop 0.45s cubic-bezier(0.2, 0.9, 0.3, 1.25) both; transform-box: fill-box; transform-origin: center; }
+@keyframes og-pop { from { opacity: 0; transform: scale(0.6); } to { opacity: 1; transform: scale(1); } }
+.og-node.og-VALUE .og-box { stroke-dasharray: 4 3; }
+.og-node.og-VALUE .og-name { font-weight: 500; font-style: italic; fill: #574c74; }
+.og-node:hover .og-box, .og-node.sel .og-box { stroke-width: 2; filter: drop-shadow(0 4px 10px rgba(91, 62, 157, 0.22)); }
+.og-node.focus .og-box { stroke-width: 2; filter: drop-shadow(0 4px 12px rgba(91, 62, 157, 0.3)); }
+
 .og-node.external { opacity: 0.55; }
-.og-node.deprecated text { text-decoration: line-through; }
+.og-node.deprecated .og-name { text-decoration: line-through; }
 .og-node.dim, .og-edge.dim { opacity: 0.15; }
 .og-badge { stroke: #fff; stroke-width: 1.5; }
 .og-badge-text { font-size: 9.5px !important; font-weight: 700 !important; fill: #fff !important; font-style: normal !important; }
 .og-edge { transition: opacity 0.15s; }
-.og-line { fill: none; stroke: #9d8fc0; stroke-width: 1.4; }
-.og-extends { stroke-dasharray: 5 4; }
-.og-identifying { stroke-width: 2.4; }
-.og-edge.lit .og-line { stroke: #5b3e9d; stroke-width: 2.2; }
+.og-line { fill: none; stroke: #b9aed6; stroke-width: 0.8; }
+.og-extends { stroke-dasharray: 4 3; }
+.og-identifying { stroke-width: 1.3; }
+.og-edge.lit .og-line { stroke: #6e52b8; stroke-width: 1.2; stroke-dasharray: 6 4; animation: og-flow 0.9s linear infinite; }
+@keyframes og-flow { to { stroke-dashoffset: -20; } }
+@media (prefers-reduced-motion: reduce) { .og-pop, .og-edge.lit .og-line { animation: none; } }
 .og-hit { fill: none; stroke: transparent; stroke-width: 12; }
-.og-elabel { font-size: 11px; fill: #5b3e9d; paint-order: stroke; stroke: #fdfcff; stroke-width: 4px; stroke-linejoin: round; pointer-events: none; }
+.og-elabel { font-size: 10.5px; fill: #5b3e9d; paint-order: stroke; stroke: #fdfcff; stroke-width: 4px; stroke-linejoin: round; pointer-events: none; }
 .og-compact { border-top: 1px solid var(--border); margin-top: 12px; }
 @media (max-width: 1000px) { .og-layout { grid-template-columns: 1fr; } .og-panel { position: static; } }

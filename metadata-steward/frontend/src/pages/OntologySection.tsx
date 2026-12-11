@@ -397,7 +397,7 @@ function SectionGraph({ sectionKey }: { sectionKey: string }) {
   const nav = useNavigate();
   const [data, setData] = useState<GraphData | null>(null);
   useEffect(() => {
-    ontologyApi.graph({ section: sectionKey }).then(setData).catch(() => setData({ nodes: [], edges: [], truncated: false }));
+    ontologyApi.graph({ section: sectionKey, values: false }).then(setData).catch(() => setData({ nodes: [], edges: [], truncated: false }));
   }, [sectionKey]);
   if (!data) return <Loading />;
   return (

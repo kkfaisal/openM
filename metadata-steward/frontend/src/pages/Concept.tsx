@@ -49,7 +49,7 @@ export default function Concept() {
       })
       .catch((e) => setError(apiMessage(e)));
     ontologyApi
-      .graph({ concept: name, depth: 1 })
+      .graph({ concept: name, depth: 1, values: false })
       .then(setGraph)
       .catch(() => setGraph(null));
   }, [name]);

@@ -1163,7 +1163,12 @@ def graph(
         if not targets:
             # Unary relation or one to a built-in type: show as an attribute of the node.
             attributes.setdefault(r.subject_id, []).append(
-                {"name": r.name, "type": builtins[0] if builtins else None, "sentence": sentence}
+                {
+                    "name": r.name,
+                    "type": builtins[0] if builtins else None,
+                    "sentence": sentence,
+                    "identifying": r.name in (concepts[r.subject_id].identify_by or []),
+                }
             )
             continue
         for role in targets:
@@ -1187,7 +1192,12 @@ def graph(
         for e in edges:
             if e["type"] == "relation" and e["target"] in values:
                 attributes.setdefault(e["source"], []).append(
-                    {"name": e["label"], "type": concepts[e["target"]].name, "sentence": e.get("sentence")}
+                    {
+                        "name": e["label"],
+                        "type": concepts[e["target"]].name,
+                        "sentence": e.get("sentence"),
+                        "identifying": bool(e.get("identifying")),
+                    }
                 )
         concepts = {k: c for k, c in concepts.items() if k not in values}
         edges = [e for e in edges if e["source"] in concepts and e["target"] in concepts]
