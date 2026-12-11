@@ -121,9 +121,9 @@ Local MLflow for development:
 
 ```bash
 cd backend
-mlflow server --port 5050 --backend-store-uri sqlite:///data/mlflow/mlflow.db --artifacts-destination ./data/mlflow/artifacts
+mlflow server --port 5055 --backend-store-uri sqlite:///data/mlflow/mlflow.db --artifacts-destination ./data/mlflow/artifacts
 # backend/.env
-MLFLOW_TRACKING_URI=http://127.0.0.1:5050
+MLFLOW_TRACKING_URI=http://127.0.0.1:5055
 ```
 
 ---

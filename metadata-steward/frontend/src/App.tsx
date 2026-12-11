@@ -18,6 +18,9 @@ import SourceDetail from "./pages/SourceDetail";
 import Connections from "./pages/Connections";
 import Knowledge from "./pages/Knowledge";
 import Quality from "./pages/Quality";
+import Ontology from "./pages/Ontology";
+import OntologySection from "./pages/OntologySection";
+import Concept from "./pages/Concept";
 
 export default function App() {
   return (
@@ -42,6 +45,9 @@ export default function App() {
         <Route path="/connections" element={<Connections />} />
         <Route path="/knowledge" element={<Knowledge />} />
         <Route path="/quality" element={<Quality />} />
+        <Route path="/ontology" element={<Ontology />} />
+        <Route path="/ontology/sections/:key" element={<OntologySection />} />
+        <Route path="/ontology/concepts/:name" element={<Concept />} />
       </Route>
       </Routes>
     </>

@@ -502,3 +502,153 @@ class SourceSummary(Base):
     generated_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
 
     source: Mapped["MetadataSource"] = relationship(back_populates="summary")
+
+
+# --------------------------------------------------------------------------- #
+# Organisation ontology (Apache Ossie aligned)
+#
+# The internal model is the source of truth; Ossie YAML/JSON is produced by
+# ``app.ossie.adapter``. Concept names are unique across the whole
+# organisation (case-insensitive) so cross-section references are unambiguous.
+# --------------------------------------------------------------------------- #
+class OntologySection(Base):
+    __tablename__ = "ontology_sections"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    key: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(128))
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    iri_base: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    visibility: Mapped[str] = mapped_column(String(16), default="ORG")  # ORG | RESTRICTED
+    stewards: Mapped[list] = mapped_column(JSON, default=list)
+    color: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+
+    concepts: Mapped[list["OntologyConcept"]] = relationship(
+        back_populates="section", cascade="all, delete-orphan"
+    )
+
+
+class OntologyConcept(Base):
+    __tablename__ = "ontology_concepts"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    section_id: Mapped[str] = mapped_column(
+        ForeignKey("ontology_sections.id", ondelete="CASCADE"), index=True
+    )
+    name: Mapped[str] = mapped_column(String(128))
+    name_key: Mapped[str] = mapped_column(String(128), unique=True, index=True)  # lower(name)
+    kind: Mapped[str] = mapped_column(String(16), default="ENTITY")  # ENTITY | VALUE
+    definition: Mapped[str | None] = mapped_column(Text, nullable=True)
+    synonyms: Mapped[list] = mapped_column(JSON, default=list)
+    builtin_base: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    identify_by: Mapped[list] = mapped_column(JSON, default=list)  # relation names
+    iri: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="DRAFT")  # DRAFT|APPROVED|DEPRECATED
+    annotations: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_by: Mapped[str] = mapped_column(String(128), default="system")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+
+    section: Mapped[OntologySection] = relationship(back_populates="concepts")
+
+
+class OntologyConceptParent(Base):
+    """Ossie ``extends``: concept → parent concept (same or another section)."""
+
+    __tablename__ = "ontology_concept_parents"
+    __table_args__ = (UniqueConstraint("concept_id", "parent_id"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    concept_id: Mapped[str] = mapped_column(
+        ForeignKey("ontology_concepts.id", ondelete="CASCADE"), index=True
+    )
+    parent_id: Mapped[str] = mapped_column(
+        ForeignKey("ontology_concepts.id", ondelete="CASCADE"), index=True
+    )
+
+
+class OntologyRelation(Base):
+    """A relationship keyed by its subject concept (Ossie: nested under the concept).
+
+    Roles beyond the subject are stored in ``OntologyRelationRole``; a role
+    points either at a concept or at a built-in value type (String, Date, ...).
+    """
+
+    __tablename__ = "ontology_relations"
+    __table_args__ = (UniqueConstraint("subject_id", "name"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    subject_id: Mapped[str] = mapped_column(
+        ForeignKey("ontology_concepts.id", ondelete="CASCADE"), index=True
+    )
+    name: Mapped[str] = mapped_column(String(128))
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    multiplicity: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    verbalizations: Mapped[list] = mapped_column(JSON, default=list)
+    iri: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="DRAFT")
+    annotations: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_by: Mapped[str] = mapped_column(String(128), default="system")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+
+    roles: Mapped[list["OntologyRelationRole"]] = relationship(
+        back_populates="relation",
+        cascade="all, delete-orphan",
+        order_by="OntologyRelationRole.position",
+    )
+
+
+class OntologyRelationRole(Base):
+    __tablename__ = "ontology_relation_roles"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    relation_id: Mapped[str] = mapped_column(
+        ForeignKey("ontology_relations.id", ondelete="CASCADE"), index=True
+    )
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    concept_id: Mapped[str | None] = mapped_column(
+        ForeignKey("ontology_concepts.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    builtin: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    role_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    relation: Mapped[OntologyRelation] = relationship(back_populates="roles")
+
+
+class OntologyEvidence(Base):
+    """Why an ontology element exists: a passage, a table, a meeting, a person."""
+
+    __tablename__ = "ontology_evidence"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    target_type: Mapped[str] = mapped_column(String(16))  # concept | relation | proposal
+    target_id: Mapped[str] = mapped_column(String(32), index=True)
+    source_kind: Mapped[str] = mapped_column(String(16), default="manual")
+    source_ref: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    quote: Mapped[str | None] = mapped_column(Text, nullable=True)
+    location: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_by: Mapped[str] = mapped_column(String(128), default="system")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
+class OntologyChange(Base):
+    """Per-element change history (shown on concept pages)."""
+
+    __tablename__ = "ontology_changes"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    section_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    target_type: Mapped[str] = mapped_column(String(16))  # section | concept | relation
+    target_id: Mapped[str] = mapped_column(String(32), index=True)
+    action: Mapped[str] = mapped_column(String(32))
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    before: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    after: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    actor: Mapped[str] = mapped_column(String(128), default="system")
+    at: Mapped[datetime] = mapped_column(DateTime, default=_now, index=True)

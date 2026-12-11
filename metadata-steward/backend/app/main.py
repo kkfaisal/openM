@@ -15,6 +15,7 @@ from .api import (
     findings,
     health,
     llm,
+    ontology,
     overview,
     policies,
     quality,
@@ -60,6 +61,7 @@ app.add_middleware(
 )
 
 for router in (
+    ontology.router,
     overview.router,
     health.router,
     findings.router,

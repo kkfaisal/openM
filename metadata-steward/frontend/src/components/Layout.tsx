@@ -12,6 +12,7 @@ import {
   History,
   Inbox,
   LayoutDashboard,
+  Network,
   Lightbulb,
   Play,
   Plug,
@@ -29,7 +30,11 @@ type NavEntry = { to: string; label: string; icon: typeof Activity; end?: boolea
 
 const NAV_GROUPS: { label: string | null; items: NavEntry[] }[] = [
   {
-    label: null,
+    label: "Ontology",
+    items: [{ to: "/ontology", label: "Sections & concepts", icon: Network }],
+  },
+  {
+    label: "Metadata (legacy)",
     items: [{ to: "/", label: "Overview", icon: LayoutDashboard, end: true }],
   },
   {
@@ -101,6 +106,10 @@ const TITLES: Record<string, { title: string; sub: string }> = {
     title: "Agent Quality",
     sub: "Monitoring and evaluation of the AI agents, traced in MLflow",
   },
+  "/ontology": {
+    title: "Ontology",
+    sub: "The organisation's shared concepts and how they relate",
+  },
   "/knowledge": {
     title: "Knowledge Base",
     sub: "Search, browse and ask questions over everything you ingested",
@@ -150,6 +159,10 @@ export default function Layout() {
     TITLES[location.pathname] ??
     (location.pathname.startsWith("/sources/")
       ? { title: "Source Detail", sub: "Connected metadata channel" }
+      : location.pathname.startsWith("/ontology/sections/")
+      ? { title: "Ontology section", sub: "Concepts, relations and the published Ossie document" }
+      : location.pathname.startsWith("/ontology/concepts/")
+      ? { title: "Concept", sub: "Definition, relations, evidence and history" }
       : location.pathname.startsWith("/findings/")
       ? { title: "Finding", sub: "Evidence, recommendations and decision history" }
       : TITLES["/"]);
