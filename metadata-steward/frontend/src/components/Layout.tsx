@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
-import { Activity, Cable, Inbox, Network, Plus, Search, Settings, Sparkles } from "lucide-react";
+import { Activity, Cable, Inbox, Network, Plus, Search, Settings, Share2, Sparkles } from "lucide-react";
 import { api } from "../api";
 import { ontologyApi, type OntSection } from "../ontologyApi";
 import { sectionPath } from "./ontology";
@@ -12,6 +12,7 @@ const NAV_GROUPS: { label: string | null; items: NavEntry[] }[] = [
     label: null,
     items: [
       { to: "/", label: "Ontology", icon: Network, end: true },
+      { to: "/graph", label: "Graph", icon: Share2 },
       { to: "/review", label: "Review", icon: Inbox },
       { to: "/sources", label: "Sources", icon: Cable },
       { to: "/ask", label: "Ask & search", icon: Search },
@@ -29,6 +30,7 @@ const NAV_GROUPS: { label: string | null; items: NavEntry[] }[] = [
 const TITLES: Record<string, { title: string; sub: string }> = {
   "/": { title: "Ontology", sub: "The organisation's shared concepts and how they relate" },
   "/ontology": { title: "Ontology", sub: "The organisation's shared concepts and how they relate" },
+  "/graph": { title: "Graph", sub: "Concepts and how they connect, across sections" },
   "/review": { title: "Review", sub: "Suggestions from your sources, waiting for a decision" },
   "/sources": { title: "Sources", sub: "Where the ontology learns from: documents, recordings, glossaries, chats" },
   "/ask": { title: "Ask & search", sub: "Question the ontology and everything it was built from" },

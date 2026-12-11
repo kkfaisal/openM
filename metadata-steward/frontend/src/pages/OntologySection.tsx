@@ -7,6 +7,7 @@ import {
   ontologyApi,
   type OntChange,
   type OntSection,
+  type GraphData,
   type SectionDetail,
   type ValidationResult,
 } from "../ontologyApi";
@@ -22,10 +23,11 @@ import {
   sectionPath,
 } from "../components/ontology";
 import { useToast } from "../components/Toast";
+import OntologyGraph from "../components/OntologyGraph";
 import { EmptyState, Loading } from "../components/ui";
 import { relTime } from "../lib/format";
 
-type Tab = "concepts" | "relations" | "publish" | "history";
+type Tab = "concepts" | "relations" | "graph" | "publish" | "history";
 type Filter = "all" | "ENTITY" | "VALUE" | "DRAFT";
 
 export default function OntologySection() {
@@ -142,6 +144,7 @@ export default function OntologySection() {
           [
             ["concepts", `Concepts (${section.concepts.length})`],
             ["relations", `Relations (${section.relations.length})`],
+            ["graph", "Graph"],
             ["publish", "Validate & export"],
             ["history", "History"],
           ] as [Tab, string][]
@@ -241,6 +244,7 @@ export default function OntologySection() {
         </div>
       )}
 
+      {tab === "graph" && <SectionGraph sectionKey={section.key} />}
       {tab === "publish" && <PublishPanel section={section} />}
       {tab === "history" && <HistoryPanel sectionKey={section.key} />}
 
@@ -386,4 +390,28 @@ function fmtVal(v: unknown): string {
   if (Array.isArray(v)) return v.length ? v.map((x) => (typeof x === "object" ? JSON.stringify(x) : String(x))).join(", ") : "∅";
   if (typeof v === "object") return JSON.stringify(v);
   return String(v);
+}
+
+
+function SectionGraph({ sectionKey }: { sectionKey: string }) {
+  const nav = useNavigate();
+  const [data, setData] = useState<GraphData | null>(null);
+  useEffect(() => {
+    ontologyApi.graph({ section: sectionKey }).then(setData).catch(() => setData({ nodes: [], edges: [], truncated: false }));
+  }, [sectionKey]);
+  if (!data) return <Loading />;
+  return (
+    <div className="card og-card">
+      <div className="card-header">
+        <div>
+          <div className="card-title">Graph</div>
+          <div className="card-sub">This section's concepts; faded ones come from other sections.</div>
+        </div>
+        <Link className="btn btn-sm" style={{ marginLeft: "auto" }} to={`/graph?section=${encodeURIComponent(sectionKey)}`}>
+          Open full screen
+        </Link>
+      </div>
+      <OntologyGraph data={data} height={520} onOpen={(n) => nav(conceptPath(n.name))} />
+    </div>
+  );
 }

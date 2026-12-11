@@ -1122,3 +1122,132 @@ def search_concepts(db: Session, q: str, limit: int = 20) -> list[SearchHit]:
             hits.append(SearchHit(c, 40, "definition"))
     hits.sort(key=lambda h: (-h.score, h.concept.name))
     return hits[:limit]
+
+
+# --------------------------------------------------------------------------- #
+# Graph view
+# --------------------------------------------------------------------------- #
+def graph(
+    db: Session,
+    *,
+    section: str | None = None,
+    concept: str | None = None,
+    depth: int = 1,
+    include_values: bool = True,
+    include_deprecated: bool = False,
+    limit: int = 400,
+) -> dict:
+    """Nodes (concepts) and edges (relations, `extends`) for drawing.
+
+    - no filter: the whole ontology
+    - section: its concepts plus the concepts they touch in other sections (marked external)
+    - concept: its neighbourhood, `depth` hops out
+    """
+    concepts = {c.id: c for c in db.query(OntologyConcept).all()}
+    if not include_deprecated:
+        concepts = {k: c for k, c in concepts.items() if c.status != "DEPRECATED"}
+    parents = [(p.concept_id, p.parent_id) for p in db.query(OntologyConceptParent).all()]
+    relations = db.query(OntologyRelation).all()
+
+    edges: list[dict] = []
+    for child, parent in parents:
+        if child in concepts and parent in concepts:
+            edges.append({"id": f"ext:{child}:{parent}", "source": child, "target": parent, "type": "extends", "label": "is a kind of"})
+    attributes: dict[str, list[dict]] = {}
+    for r in relations:
+        if r.subject_id not in concepts or (r.status == "DEPRECATED" and not include_deprecated):
+            continue
+        sentence = (r.verbalizations or [None])[0]
+        targets = [role for role in r.roles if role.concept_id in concepts]
+        builtins = [role.builtin for role in r.roles if role.builtin]
+        if not targets:
+            # Unary relation or one to a built-in type: show as an attribute of the node.
+            attributes.setdefault(r.subject_id, []).append(
+                {"name": r.name, "type": builtins[0] if builtins else None, "sentence": sentence}
+            )
+            continue
+        for role in targets:
+            edges.append(
+                {
+                    "id": f"rel:{r.id}:{role.concept_id}",
+                    "relation_id": r.id,
+                    "source": r.subject_id,
+                    "target": role.concept_id,
+                    "type": "relation",
+                    "label": r.name,
+                    "sentence": sentence,
+                    "multiplicity": r.multiplicity,
+                    "identifying": r.name in (concepts[r.subject_id].identify_by or []),
+                    "status": r.status,
+                }
+            )
+
+    if not include_values:
+        values = {k for k, c in concepts.items() if c.kind == "VALUE"}
+        for e in edges:
+            if e["type"] == "relation" and e["target"] in values:
+                attributes.setdefault(e["source"], []).append(
+                    {"name": e["label"], "type": concepts[e["target"]].name, "sentence": e.get("sentence")}
+                )
+        concepts = {k: c for k, c in concepts.items() if k not in values}
+        edges = [e for e in edges if e["source"] in concepts and e["target"] in concepts]
+
+    adjacency: dict[str, set[str]] = {}
+    for e in edges:
+        adjacency.setdefault(e["source"], set()).add(e["target"])
+        adjacency.setdefault(e["target"], set()).add(e["source"])
+
+    focus: set[str] = set()
+    keep: set[str]
+    if concept:
+        c = find_concept(db, concept)
+        if not c or c.id not in concepts:
+            raise OntologyError(f"Concept '{concept}' not found.", status=404)
+        focus = {c.id}
+        keep = {c.id}
+        frontier = {c.id}
+        for _ in range(max(1, min(depth, 4))):
+            frontier = {n for f in frontier for n in adjacency.get(f, ())} - keep
+            keep |= frontier
+    elif section:
+        sec = get_section(db, section)
+        focus = {k for k, c in concepts.items() if c.section_id == sec.id}
+        keep = set(focus) | {n for f in focus for n in adjacency.get(f, ())}
+    else:
+        keep = set(concepts)
+
+    truncated = len(keep) > limit
+    if truncated:
+        # Keep the focus first, then the most connected.
+        ranked = sorted(keep, key=lambda k: (k not in focus, -len(adjacency.get(k, ()))))
+        keep = set(ranked[:limit])
+
+    sections = {s.id: s for s in db.query(OntologySection).all()}
+    nodes = []
+    for k in keep:
+        c = concepts[k]
+        s = sections.get(c.section_id)
+        nodes.append(
+            {
+                "id": c.id,
+                "name": c.name,
+                "kind": c.kind,
+                "status": c.status,
+                "definition": c.definition,
+                "synonyms": list(c.synonyms or []),
+                "base": c.builtin_base,
+                "section": s.key if s else None,
+                "section_name": s.name if s else None,
+                "color": s.color if s else None,
+                "external": bool(section) and k not in focus,
+                "focus": bool(concept) and k in focus,
+                "degree": len(adjacency.get(k, ())),
+                "attributes": attributes.get(k, []),
+            }
+        )
+    nodes.sort(key=lambda n: n["name"].lower())
+    return {
+        "nodes": nodes,
+        "edges": [e for e in edges if e["source"] in keep and e["target"] in keep],
+        "truncated": truncated,
+    }

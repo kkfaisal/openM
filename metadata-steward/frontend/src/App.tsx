@@ -8,6 +8,7 @@ import Review from "./pages/Review";
 import Sources from "./pages/Sources";
 import SourceDetail from "./pages/SourceDetail";
 import Ask from "./pages/Ask";
+import Graph from "./pages/Graph";
 import Activity from "./pages/Activity";
 import Settings from "./pages/Settings";
 
@@ -21,6 +22,7 @@ export default function App() {
           <Route path="/ontology" element={<Navigate to="/" replace />} />
           <Route path="/ontology/sections/:key" element={<OntologySection />} />
           <Route path="/ontology/concepts/:name" element={<Concept />} />
+          <Route path="/graph" element={<Graph />} />
           <Route path="/review" element={<Review />} />
           <Route path="/sources" element={<Sources />} />
           <Route path="/sources/:id" element={<SourceDetail />} />

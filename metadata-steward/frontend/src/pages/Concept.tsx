@@ -1,13 +1,15 @@
 // A single concept: definition, relations as sentences, hierarchy, evidence, history.
 import { useCallback, useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { Archive, CheckCircle2, KeyRound, Pencil, Plus, Trash2 } from "lucide-react";
+import { Archive, CheckCircle2, KeyRound, Network, Pencil, Plus, Trash2 } from "lucide-react";
+import OntologyGraph from "../components/OntologyGraph";
 import {
   ApiError,
   apiMessage,
   ontologyApi,
   type ConceptDetail,
   type OntSection,
+  type GraphData,
   type RelationOut,
 } from "../ontologyApi";
 import {
@@ -35,6 +37,7 @@ export default function Concept() {
   const [relModal, setRelModal] = useState<null | { relation?: RelationOut }>(null);
   const [note, setNote] = useState("");
   const [historyKey, setHistoryKey] = useState(0);
+  const [graph, setGraph] = useState<GraphData | null>(null);
 
   const load = useCallback(() => {
     ontologyApi
@@ -45,6 +48,10 @@ export default function Concept() {
         setHistoryKey((k) => k + 1);
       })
       .catch((e) => setError(apiMessage(e)));
+    ontologyApi
+      .graph({ concept: name, depth: 1 })
+      .then(setGraph)
+      .catch(() => setGraph(null));
   }, [name]);
 
   useEffect(() => {
@@ -165,6 +172,21 @@ export default function Concept() {
           </span>
         </div>
       </div>
+
+      {graph && graph.nodes.length > 1 && (
+        <div className="card og-card">
+          <div className="card-header">
+            <div>
+              <div className="card-title">Neighbourhood</div>
+              <div className="card-sub">Everything one step from {concept.name}. Double-click a concept to open it.</div>
+            </div>
+            <Link className="btn btn-sm" style={{ marginLeft: "auto" }} to={`/graph?concept=${encodeURIComponent(concept.name)}`}>
+              <Network size={14} /> Explore in graph
+            </Link>
+          </div>
+          <OntologyGraph data={graph} height={320} compact selected={graph.nodes.find((n) => n.focus)?.id} onOpen={(n) => nav(conceptPath(n.name))} />
+        </div>
+      )}
 
       <div className="onto-concept-grid">
         <div className="onto-col">

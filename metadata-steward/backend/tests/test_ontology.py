@@ -97,3 +97,23 @@ def test_import_rejects_invalid_document(client):
     r = client.post("/api/ontology/sections/core/import", json={"content": "version: 0.1\nname: x\nontology: []"})
     assert r.status_code == 400
     assert r.json()["detail"]["details"]
+
+
+def test_graph_views(client):
+    g = client.get("/api/ontology/graph").json()
+    names = {n["name"] for n in g["nodes"]}
+    assert {"Party", "Person", "Organisation", "PartyId"} <= names
+    by_name = {n["name"]: n["id"] for n in g["nodes"]}
+    kinds = {(e["type"], e["source"], e["target"]) for e in g["edges"]}
+    assert ("extends", by_name["Person"], by_name["Party"]) in kinds
+    assert ("relation", by_name["Party"], by_name["PartyId"]) in kinds
+    # Hiding value types folds them into attributes.
+    g = client.get("/api/ontology/graph", params={"values": False}).json()
+    party = next(n for n in g["nodes"] if n["name"] == "Party")
+    assert "PartyId" not in {n["name"] for n in g["nodes"]}
+    assert any(a["type"] == "PartyId" for a in party["attributes"])
+    # Neighbourhood of Person, one hop.
+    g = client.get("/api/ontology/graph", params={"concept": "Person"}).json()
+    assert {n["name"] for n in g["nodes"]} == {"Person", "Party", "EmailAddress"}
+    assert next(n for n in g["nodes"] if n["name"] == "Person")["focus"]
+    assert client.get("/api/ontology/graph", params={"concept": "Nope"}).status_code == 404

@@ -184,6 +184,23 @@ def builtins() -> list[str]:
     return onto.BUILTINS
 
 
+@router.get("/graph")
+def graph(
+    section: str | None = None,
+    concept: str | None = None,
+    depth: int = 1,
+    values: bool = True,
+    deprecated: bool = False,
+    limit: int = 400,
+    db: Session = Depends(get_db),
+) -> dict:
+    try:
+        return onto.graph(db, section=section, concept=concept, depth=depth, include_values=values, include_deprecated=deprecated, limit=min(limit, 1000))
+    except onto.OntologyError as e:
+        _fail(e)
+        raise
+
+
 @router.get("/search")
 def search(q: str = Query(..., min_length=1), limit: int = 20, db: Session = Depends(get_db)) -> list[dict]:
     return [

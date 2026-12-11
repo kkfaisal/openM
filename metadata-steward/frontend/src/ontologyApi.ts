@@ -184,6 +184,42 @@ export class ApiError extends Error {
   }
 }
 
+export interface GraphNode {
+  id: string;
+  name: string;
+  kind: ConceptKind;
+  status: OntStatus;
+  definition: string | null;
+  synonyms: string[];
+  base: string | null;
+  section: string | null;
+  section_name: string | null;
+  color: string | null;
+  external: boolean;
+  focus: boolean;
+  degree: number;
+  attributes: { name: string; type: string | null; sentence: string | null }[];
+}
+
+export interface GraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  type: "relation" | "extends";
+  label: string;
+  relation_id?: string;
+  sentence?: string | null;
+  multiplicity?: string | null;
+  identifying?: boolean;
+  status?: OntStatus;
+}
+
+export interface GraphData {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  truncated: boolean;
+}
+
 const BASE = "/api/ontology";
 
 /** Fetch `/api${path}`, raising ApiError with the server's message on failure. */
@@ -225,6 +261,11 @@ export const json = (method: string, body: unknown): RequestInit => ({
 
 export const ontologyApi = {
   summary: () => call<OntSummary>("/summary"),
+  graph: (params: { section?: string; concept?: string; depth?: number; values?: boolean } = {}) => {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== "") q.set(k, String(v));
+    return call<GraphData>(`/graph?${q}`);
+  },
   builtins: () => call<string[]>("/builtins"),
   search: (q: string) => call<SearchHit[]>(`/search?q=${encodeURIComponent(q)}`),
 
